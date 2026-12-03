@@ -1,0 +1,135 @@
+/**
+ * 端末（iPad・PC のブラウザ）の中に覚えておくもの。サーバーには送らない。
+ * - 最近開いた PDF と、最後に見ていたページ（次に開いたとき、続きから読めるように）
+ * - 図の説明（同じ図をもう一度押したら、AI に聞き直さずにすぐ読む）
+ *
+ * PDF は中身のハッシュ（SHA-256）で見分ける。名前を変えても同じ PDF なら同じものとして扱う。
+ * 保存に失敗しても（容量がいっぱい・プライベートブラウズなど）、アプリはそのまま使えるようにする。
+ */
+import type { Explanation } from './api'
+
+/** 覚えておく PDF の数。古いものから消す */
+const MAX_FILES = 5
+/** 1 ページに覚えておく図の説明の数 */
+const MAX_EXPLANATIONS_PER_PAGE = 20
+
+export type RecentFile = { id: string; name: string; page: number; openedAt: number }
+type FileRecord = RecentFile & { data: Blob }
+type ExplanationRecord = { key: string; items: Explanation[] }
+
+let dbPromise: Promise<IDBDatabase> | null = null
+
+function db(): Promise<IDBDatabase> {
+  dbPromise ??= new Promise((resolve, reject) => {
+    const req = indexedDB.open('lecture-reader', 1)
+    req.onupgradeneeded = () => {
+      const d = req.result
+      d.createObjectStore('files', { keyPath: 'id' })
+      d.createObjectStore('explanations', { keyPath: 'key' })
+    }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+  return dbPromise
+}
+
+function done<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+}
+
+async function store(name: 'files' | 'explanations', mode: IDBTransactionMode) {
+  return (await db()).transaction(name, mode).objectStore(name)
+}
+
+/** PDF の中身から ID を作る */
+export async function fileIdOf(data: ArrayBuffer): Promise<string> {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', data))
+  return Array.from(hash.slice(0, 16), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+/** 開いた PDF を覚える。すでに覚えていれば、最後に見ていたページを返す */
+export async function rememberFile(id: string, name: string, data: Blob): Promise<number> {
+  try {
+    const files = await store('files', 'readwrite')
+    const old = (await done(files.get(id))) as FileRecord | undefined
+    const page = old?.page ?? 1
+    await done(files.put({ id, name, data, page, openedAt: Date.now() } satisfies FileRecord))
+    // 多すぎたら古いものから消す（その PDF の図の説明も消す）
+    const all = ((await done((await store('files', 'readonly')).getAll())) as FileRecord[]).sort(
+      (a, b) => b.openedAt - a.openedAt,
+    )
+    for (const f of all.slice(MAX_FILES)) await forgetFile(f.id)
+    // iPad の Safari が容量不足のときに勝手に消さないよう頼んでおく（断られても困らない）
+    void navigator.storage?.persist?.()
+    return page
+  } catch (e) {
+    console.warn('PDF を端末に覚えられませんでした', e)
+    return 1
+  }
+}
+
+export async function forgetFile(id: string): Promise<void> {
+  try {
+    await done((await store('files', 'readwrite')).delete(id))
+    const explanations = await store('explanations', 'readwrite')
+    const keys = (await done(explanations.getAllKeys())) as string[]
+    for (const key of keys.filter((k) => k.startsWith(`${id}:`))) await done(explanations.delete(key))
+  } catch (e) {
+    console.warn('覚えた PDF を消せませんでした', e)
+  }
+}
+
+/** 最近開いた PDF（新しい順） */
+export async function recentFiles(): Promise<RecentFile[]> {
+  try {
+    const all = (await done((await store('files', 'readonly')).getAll())) as FileRecord[]
+    return all.sort((a, b) => b.openedAt - a.openedAt).map(({ id, name, page, openedAt }) => ({ id, name, page, openedAt }))
+  } catch {
+    return []
+  }
+}
+
+export async function loadFile(id: string): Promise<File | null> {
+  try {
+    const rec = (await done((await store('files', 'readonly')).get(id))) as FileRecord | undefined
+    return rec ? new File([rec.data], rec.name, { type: 'application/pdf' }) : null
+  } catch {
+    return null
+  }
+}
+
+/** 最後に見ていたページを覚える */
+export async function rememberPage(id: string, page: number): Promise<void> {
+  try {
+    const files = await store('files', 'readwrite')
+    const rec = (await done(files.get(id))) as FileRecord | undefined
+    if (rec && rec.page !== page) await done(files.put({ ...rec, page }))
+  } catch {
+    // 覚えられなくても読むのには困らない
+  }
+}
+
+export async function savedExplanations(id: string, page: number): Promise<Explanation[]> {
+  try {
+    const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}`))) as ExplanationRecord | undefined
+    return rec?.items ?? []
+  } catch {
+    return []
+  }
+}
+
+export async function rememberExplanation(id: string, page: number, ex: Explanation): Promise<void> {
+  if (!ex.bbox) return
+  try {
+    const key = `${id}:${page}`
+    const explanations = await store('explanations', 'readwrite')
+    const rec = (await done(explanations.get(key))) as ExplanationRecord | undefined
+    const items = [ex, ...(rec?.items ?? [])].slice(0, MAX_EXPLANATIONS_PER_PAGE)
+    await done(explanations.put({ key, items } satisfies ExplanationRecord))
+  } catch (e) {
+    console.warn('図の説明を端末に覚えられませんでした', e)
+  }
+}

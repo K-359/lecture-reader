@@ -1,3 +1,4 @@
+import { apiFetch } from './apiFetch'
 import type { CapturedImages } from './capture'
 import type { Box } from './textLayer'
 
@@ -10,7 +11,7 @@ export async function readAt(
   unit: ReadUnit,
   signal: AbortSignal,
 ): Promise<string> {
-  const res = await fetch('/api/read', {
+  const res = await apiFetch('/api/read', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...images, x, y, unit }),
@@ -59,7 +60,7 @@ export async function explainAt(
   signal: AbortSignal,
   onSummary?: (s: ExplainSummary) => void,
 ): Promise<Explanation> {
-  const res = await fetch('/api/explain', {
+  const res = await apiFetch('/api/explain', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...images, target }),

@@ -307,6 +307,66 @@
   margin: 0;
 }
 
+/* 最初の画面の「続きから読む」。前に開いた PDF を、最後に見ていたページから開く */
+.recent {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 24px;
+  text-align: left;
+}
+
+.recent h2 {
+  margin: 0;
+  font-size: 1.2rem;
+  color: var(--accent);
+}
+
+.recent-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 24px;
+  width: min(36em, 90vw);
+  text-align: left;
+}
+
+.recent-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-page {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+/* ログインが切れたときの案内。画面の一番上に、どの表示でも出す */
+.login-banner {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 16px 12px 24px;
+  font-weight: 700;
+  color: #000;
+  background: var(--danger);
+  border-radius: 16px;
+  box-shadow: 0 0 0 4px #000;
+  transform: translateX(-50%);
+  /* left: 50% のままだと幅が画面の半分に縮んで折り返すので、中身の幅に合わせる */
+  width: max-content;
+  max-width: calc(100vw - 24px);
+}
+
+.login-banner .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 /* ---------- 下の読み取り結果 ---------- */
 .reader {
   display: grid;

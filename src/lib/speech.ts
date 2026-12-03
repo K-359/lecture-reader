@@ -4,6 +4,8 @@
  * - voicevox: API サーバー経由の VOICEVOX。日本語が自然だが、1文ごとに合成の待ちがある
  * - azure: API サーバー経由の Azure AI Speech。日本語が自然で、合成も速い（1文 0.3 秒ほど）
  */
+import { apiFetch } from './apiFetch'
+
 
 export type VoiceEngine = 'browser' | 'voicevox' | 'azure'
 
@@ -243,7 +245,7 @@ function synthesizeCached(text: string, opts: SpeakOptions, signal: AbortSignal)
   const key = `${JSON.stringify(voice)}|${rate}|${text}`
   const hit = audioCache.get(key)
   if (hit) return hit
-  const p = fetch('/api/tts', {
+  const p = apiFetch('/api/tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...voice, text, speed: rate }),
@@ -317,7 +319,7 @@ async function speakBuffered(parts: string[], starts: number[], opts: SpeakOptio
 export type AzureVoice = { id: string; label: string; hd: boolean }
 
 export async function fetchAzureVoices(): Promise<AzureVoice[]> {
-  const res = await fetch('/api/tts/azure/voices')
+  const res = await apiFetch('/api/tts/azure/voices')
   const data = (await res.json().catch(() => ({}))) as { voices?: AzureVoice[]; error?: string }
   if (!res.ok || !data.voices) throw new Error(data.error ?? 'Azure の声の一覧を取れませんでした。')
   return data.voices
@@ -327,7 +329,7 @@ export async function fetchAzureVoices(): Promise<AzureVoice[]> {
 export type VoicevoxStyle = { id: number; speaker: string; style: string }
 
 export async function fetchVoicevoxStyles(): Promise<VoicevoxStyle[]> {
-  const res = await fetch('/api/tts/speakers')
+  const res = await apiFetch('/api/tts/speakers')
   const data = (await res.json().catch(() => ({}))) as { styles?: VoicevoxStyle[]; error?: string }
   if (!res.ok || !data.styles) throw new Error(data.error ?? 'VOICEVOX の話者一覧を取れませんでした。')
   return data.styles

@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react'
-import { explainAt, readAt, type ExplainStep, type ExplainSummary, type ExplainTarget } from './lib/api'
+import { explainAt, readAt, type ExplainStep, type ExplainSummary, type ExplainTarget, type Explanation } from './lib/api'
+import { LOGIN_REQUIRED_EVENT } from './lib/apiFetch'
 import { captureAround, captureRegion } from './lib/capture'
+import {
+  fileIdOf,
+  loadFile as loadSavedFile,
+  recentFiles,
+  rememberExplanation,
+  rememberFile,
+  rememberPage,
+  savedExplanations,
+  type RecentFile,
+} from './lib/library'
 import { isCancelled, openPdf, pageAspect, renderPage, type PDFDocumentProxy, type PDFPageProxy } from './lib/pdf'
 import {
   fetchAzureVoices,
@@ -55,6 +66,25 @@ function boxFrom(rect: DOMRect, x0: number, y0: number, x1: number, y1: number):
     top: Math.min(ny(y0), ny(y1)),
     bottom: Math.max(ny(y0), ny(y1)),
   }
+}
+
+/** 2つの範囲の重なり具合（0〜1） */
+function overlapRatio(a: Box, b: Box): number {
+  const w = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left))
+  const h = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top))
+  const area = (x: Box) => (x.right - x.left) * (x.bottom - x.top)
+  const inter = w * h
+  return inter / (area(a) + area(b) - inter || 1)
+}
+
+/** 端末に覚えてある図の説明から、今回押した場所（または囲んだ範囲）のものを探す */
+function findSaved(saved: Explanation[], target: ExplainTarget): Explanation | undefined {
+  const area = (b: Box) => (b.right - b.left) * (b.bottom - b.top)
+  const hits = saved.filter((ex) =>
+    ex.bbox && (target.type === 'point' ? inside(ex.bbox, target.x, target.y) : overlapRatio(ex.bbox, target) >= 0.8),
+  )
+  // 図の中の小さい図を押したときは、小さい方を選ぶ
+  return hits.sort((x, y) => area(x.bbox!) - area(y.bbox!))[0]
 }
 
 /**
@@ -114,7 +144,8 @@ export default function App() {
   const [rate, setRate] = useState(() => loadNumber('rate', 1))
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   const [text, setText] = useState('')
-  const [result, setResult] = useState<{ source: Source; ms: number } | null>(null)
+  /** saved: 端末に覚えてあった図の説明を使った */
+  const [result, setResult] = useState<{ source: Source; ms: number; saved?: boolean } | null>(null)
   /** クリックしてから声が出始めるまでの時間 */
   const [voiceMs, setVoiceMs] = useState<number | null>(null)
   const [engine, setEngine] = useState<VoiceEngine>(() => {
@@ -144,6 +175,11 @@ export default function App() {
     return saved === null ? !prefersReducedMotion() : saved === 'on'
   })
   const [camera, setCamera] = useState<Camera>(CAMERA_HOME)
+  /** 開いている PDF の ID（中身のハッシュ）。端末に覚えるときに使う */
+  const [docId, setDocId] = useState<string | null>(null)
+  const [recent, setRecent] = useState<RecentFile[]>([])
+  /** 公開版で Cloudflare Access のログインが切れた */
+  const [loginExpired, setLoginExpired] = useState(false)
   const cameraRef = useRef<Camera>(CAMERA_HOME)
 
   const viewerRef = useRef<HTMLDivElement>(null)
@@ -218,24 +254,51 @@ export default function App() {
       return
     }
     try {
-      const next = await openPdf(file)
+      const [next, id] = await Promise.all([openPdf(file), file.arrayBuffer().then(fileIdOf)])
+      // 前に開いたことがある PDF なら、最後に見ていたページから開く
+      const lastPage = Math.min(next.numPages, Math.max(1, await rememberFile(id, file.name, file)))
       setDoc((prev) => {
         void prev?.loadingTask.destroy()
         return next
       })
+      setDocId(id)
       setFileName(file.name)
-      setPageNumber(1)
+      setPageNumber(lastPage)
+      void recentFiles().then(setRecent)
       setMarker(null)
       setHighlights([])
       setFigure(null)
       setSelection(null)
       setResult(null)
-      setText('')
+      setText(lastPage > 1 ? `前回の続きの ${lastPage} ページ目から開きました。` : '')
       setStatus({ kind: 'idle' })
     } catch {
       setStatus({ kind: 'error', message: 'PDFを開けませんでした。' })
     }
   }, [])
+
+  // 最近開いた PDF の一覧（最初の画面に出す）
+  useEffect(() => {
+    void recentFiles().then(setRecent)
+  }, [])
+
+  // 最後に見ていたページを覚える（次に開いたとき、続きから読めるように）
+  useEffect(() => {
+    if (docId) void rememberPage(docId, pageNumber)
+  }, [docId, pageNumber])
+
+  // 公開版でログインが切れたら、ログインし直すよう大きく出す
+  useEffect(() => {
+    const onExpired = () => setLoginExpired(true)
+    window.addEventListener(LOGIN_REQUIRED_EVENT, onExpired)
+    return () => window.removeEventListener(LOGIN_REQUIRED_EVENT, onExpired)
+  }, [])
+
+  const openRecent = async (f: RecentFile) => {
+    const file = await loadSavedFile(f.id)
+    if (file) await loadFile(file)
+    else setStatus({ kind: 'error', message: '保存した PDF を開けませんでした。もう一度ファイルを選んでください。' })
+  }
 
   // ページを取り出す
   useEffect(() => {
@@ -360,8 +423,9 @@ export default function App() {
     } = {},
   ) => {
     const pageNum = opts.pageNum ?? pageNumber
-    const images = target.type === 'point' ? await captureAround(p, target.x, target.y) : await captureRegion(p, target)
+    const id = docId
     let spoken = false
+    let saved = false
     const showSummary = (ex: ExplainSummary) => {
       if (controller.signal.aborted || spoken) return
       spoken = true
@@ -369,13 +433,24 @@ export default function App() {
       setSelection(null)
       setHighlights(ex.bbox ? [ex.bbox] : [])
       setText(ex.summary)
-      setResult({ source: 'figure', ms: performance.now() - startedAt })
+      setResult({ source: 'figure', ms: performance.now() - startedAt, saved })
       const segments: Segment[] = [{ text: ex.summary, box: null }]
       if (opts.prefix) segments.unshift({ text: opts.prefix, box: null })
       sayParts(segments, startedAt)
     }
-    const ex = await explainAt(images, target, controller.signal, showSummary)
+    // 同じ図を前に説明していれば、AI に聞き直さずにすぐ読む（速く、料金もかからず、説明の範囲も毎回同じになる）
+    const hit = id ? findSaved(await savedExplanations(id, pageNum), target) : undefined
     if (controller.signal.aborted) return
+    let ex: Explanation
+    if (hit) {
+      saved = true
+      ex = hit
+    } else {
+      const images = target.type === 'point' ? await captureAround(p, target.x, target.y) : await captureRegion(p, target)
+      ex = await explainAt(images, target, controller.signal, showSummary)
+      if (controller.signal.aborted) return
+      if (id && ex.steps.length > 0) void rememberExplanation(id, pageNum, ex)
+    }
     showSummary(ex)
     setFigure(
       ex.steps.length > 0
@@ -843,6 +918,16 @@ export default function App() {
       )}
 
       {/* 全画面のときのエラーは、PDF の上の真ん中に出す（消えるまでの間だけ） */}
+      {/* ログインが切れたら、どの画面でも一番上に大きく出す */}
+      {loginExpired && (
+        <div className="login-banner" role="alert">
+          <span>ログインの期限が切れました。</span>
+          <button type="button" className="btn primary" onClick={() => window.location.reload()}>
+            ログインし直す
+          </button>
+        </div>
+      )}
+
       {chromeHidden && status.kind === 'error' && (
         <div className="floating-status" role="alert">
           <span className="badge error">{status.message}</span>
@@ -915,6 +1000,17 @@ export default function App() {
           </div>
         ) : (
           <div className="empty">
+            {recent.length > 0 && (
+              <section className="recent" aria-label="最近開いた PDF">
+                <h2>続きから読む</h2>
+                {recent.map((f) => (
+                  <button key={f.id} type="button" className="btn recent-item" onClick={() => void openRecent(f)}>
+                    <span className="recent-name">{f.name.replace(/\.pdf$/i, '')}</span>
+                    <span className="recent-page">{f.page} ページ目</span>
+                  </button>
+                ))}
+              </section>
+            )}
             <p>講義資料のPDFを開いてください。</p>
             <p>ここにファイルを落としても開けます。</p>
             <p>開いたら、読みたい場所をクリック（タップ）すると読み上げます。</p>
@@ -989,7 +1085,7 @@ export default function App() {
             {status.kind === 'error' && <span className="badge error">{status.message}</span>}
             {result && status.kind !== 'error' && status.kind !== 'reading' && (
               <span className="badge source">
-                {result.source === 'pdf' ? 'PDFの文字' : result.source === 'figure' ? 'AIで図を説明' : 'AIで読み取り'}・{(result.ms / 1000).toFixed(1)}秒
+                {result.source === 'pdf' ? 'PDFの文字' : result.source === 'figure' ? (result.saved ? '保存した図の説明' : 'AIで図を説明') : 'AIで読み取り'}・{(result.ms / 1000).toFixed(1)}秒
                 {voiceMs !== null && `／声まで ${(voiceMs / 1000).toFixed(1)}秒`}
               </span>
             )}
