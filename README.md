@@ -102,6 +102,16 @@ Google と Azure を使うには、`.env` にキーを書いて `npm run dev` �
 - **Azure**（毎月50万文字まで無料の F0 プラン）：Azure portal で「Speech サービス」のリソースを作る（リージョンは Japan East など）。
   「キーとエンドポイント」のキー1を `AZURE_SPEECH_KEY`、リージョン名（例 `japaneast`）を `AZURE_SPEECH_REGION` に書く
 
+### iPad のホーム画面に追加する（PWA）
+
+公開したアドレス（HTTPS）を iPad の Safari で開き、共有ボタン →「ホーム画面に追加」を押すと、
+アイコン「よみあげ」からアプリのように開けます（アドレスバーが出ず、画面を広く使えます）。
+
+- 公開版（`npm run build` の出力）では Service Worker が画面の部品を iPad に保存し、次から速く開きます
+- 読み取り・図の説明・声はサーバーを使うので、電波のない所では使えません
+- 開発中（`npm run dev`）は Service Worker を使いません。公開版と同じ動きは `npm run build` のあと `npx vite preview` で確かめられます
+- アイコンの図柄は `public/icon.svg`。変えたら `python3 scripts/make-icons.py` で PNG を作り直します（Pillow が必要）
+
 ## 構成
 
 - `src/` … フロントエンド（React + Vite）
@@ -113,9 +123,14 @@ Google と Azure を使うには、`.env` にキーを書いて `npm run dev` �
   - `lib/readingOrder.ts` ↓キーで読む順（XY-cut）
   - `lib/images.ts` ページに貼られた画像の位置
   - `compare/` 声の聞き比べページ
+- `public/` … そのまま配るファイル
+  - `manifest.webmanifest` ホーム画面に追加したときの名前・アイコン・表示のしかた
+  - `sw.js` Service Worker（画面の部品を保存する。/api/ は保存しない）
+  - `icon.svg` / `icon-*.png` / `apple-touch-icon.png` アイコン
 - `server/` … API サーバー（Hono）。API キーをブラウザに渡さないために Claude の呼び出しはここで行う
   - `prompt.ts` 読み取り・図の説明の指示文
   - `voicevox.ts` VOICEVOX への中継
+  - `azure.ts` Azure の音声合成への中継
   - `compareTts.ts` 声の聞き比べ用（VOICEVOX・Google・Azure）
 
 ## 設定（.env）

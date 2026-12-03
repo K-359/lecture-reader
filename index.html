@@ -2,9 +2,21 @@
 <html lang="ja">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>講義資料よみあげ</title>
+    <meta name="description" content="講義資料の PDF の押した場所を読み上げ、図やグラフは AI が説明する" />
+
+    <!-- ホーム画面に追加して、アプリのように開けるようにする（PWA） -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="theme-color" content="#0b0b0f" />
+
+    <!-- iPad の Safari 向け: ホーム画面から開いたときはアドレスバーを出さず、上の時計の帯も黒にする -->
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+    <meta name="apple-mobile-web-app-title" content="よみあげ" />
   </head>
   <body>
     <div id="root"></div>
