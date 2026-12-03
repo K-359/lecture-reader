@@ -30,3 +30,7 @@ dist-ssr
 
 # 動作確認に使う実際の講義資料（著作物なので公開しない）
 samples/private/
+
+# Cloudflare（wrangler）の作業ファイルと手元用のキー
+.wrangler/
+.dev.vars*

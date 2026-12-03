@@ -1,6 +1,8 @@
+/**
+ * API の中身。Node で動かす開発用（node.ts）と、Cloudflare Workers で動かす公開用（worker.ts）の両方から使う。
+ * 環境変数は読み込み時ではなく使うときに読む（Node では .env を読む前に、このファイルが読み込まれるため）。
+ */
 import Anthropic from '@anthropic-ai/sdk'
-import { serve } from '@hono/node-server'
-import { config } from 'dotenv'
 import { Hono } from 'hono'
 import { stream } from 'hono/streaming'
 import {
@@ -15,25 +17,22 @@ import {
   type ReadUnit,
 } from './prompt.ts'
 import { AzureUnavailableError, listAzureVoices, synthesizeAzure } from './azure.ts'
-import { registerCompareRoutes } from './compareTts.ts'
 import { listStyles, synthesize, VoicevoxUnavailableError } from './voicevox.ts'
 
-// .env の値を、起動元のシェルから引き継いだ環境変数より優先する
-config({ override: true })
-
-// PORT ではなく API_PORT を読む。PORT は Vite 側の起動ツールが 5175 を入れてくることがあり、ぶつかって起動できなくなるため
-const PORT = Number(process.env.API_PORT ?? 8787)
 // 読み取りは書き起こしだけなので、速さを優先して Haiku の思考なしを既定にする
-const MODEL = process.env.READER_MODEL ?? 'claude-haiku-5-5'
-const EFFORT = (process.env.READER_EFFORT ?? 'low') as 'low' | 'medium' | 'high'
+const model = () => process.env.READER_MODEL ?? 'claude-haiku-5-5'
+const effort = () => (process.env.READER_EFFORT ?? 'low') as 'low' | 'medium' | 'high'
 // Haiku 5.5 で思考を切れるのは effort が high 以下のとき。Opus 5.5 などは切れないので READER_THINKING=on にする
-const THINKING_ON = process.env.READER_THINKING === 'on'
+const thinkingOn = () => process.env.READER_THINKING === 'on'
 
-const hasCredentials = Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN)
-const NO_KEY_MESSAGE = 'APIキーが設定されていません。.env に ANTHROPIC_API_KEY を書いてください。'
+export const hasCredentials = () => Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN)
+export const NO_KEY_MESSAGE = 'APIキーが設定されていません。ANTHROPIC_API_KEY を設定してください。'
+export const describeSettings = () => `model: ${model()}, effort: ${effort()}, thinking: ${thinkingOn() ? 'on' : 'off'}`
 
-const client = new Anthropic()
-const app = new Hono()
+let anthropic: Anthropic | null = null
+const client = () => (anthropic ??= new Anthropic())
+
+export const app = new Hono()
 
 type ReadRequest = {
   /** ページ全体の画像（JPEG の base64、data URL の接頭辞なし）。クリック位置に印を描いてある */
@@ -58,7 +57,7 @@ function isReadRequest(body: unknown): body is ReadRequest {
   )
 }
 
-app.get('/api/health', (c) => c.json({ ok: true, model: MODEL }))
+app.get('/api/health', (c) => c.json({ ok: true, model: model() }))
 
 // ---------- VOICEVOX ----------
 
@@ -133,11 +132,11 @@ app.post('/api/read', async (c) => {
 
   const startedAt = Date.now()
   try {
-    const response = await client.messages.create({
-      model: MODEL,
+    const response = await client().messages.create({
+      model: model(),
       max_tokens: 16000,
-      thinking: THINKING_ON ? { type: 'adaptive' } : { type: 'disabled' },
-      output_config: { effort: EFFORT },
+      thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
+      output_config: { effort: effort() },
       system: SYSTEM_PROMPT,
       messages: [
         {
@@ -182,7 +181,7 @@ function apiErrorResponse(tag: string, error: unknown): [{ error: string }, 429 
     console.error(`[${tag}] APIエラー ${error.status}:`, error.message)
     return [{ error: '読み取りに失敗しました。' }, 502]
   }
-  if (!hasCredentials) {
+  if (!hasCredentials()) {
     console.error(`[${tag}] ${NO_KEY_MESSAGE}`)
     return [{ error: NO_KEY_MESSAGE }, 500]
   }
@@ -300,11 +299,11 @@ app.post('/api/explain', async (c) => {
   const size = { width: body.pageWidth, height: body.pageHeight }
   const startedAt = Date.now()
 
-  const ms = client.messages.stream({
-    model: MODEL,
+  const ms = client().messages.stream({
+    model: model(),
     max_tokens: 4000,
-    thinking: THINKING_ON ? { type: 'adaptive' } : { type: 'disabled' },
-    output_config: { effort: EFFORT, format: { type: 'json_schema', schema: EXPLAIN_SCHEMA } },
+    thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
+    output_config: { effort: effort(), format: { type: 'json_schema', schema: EXPLAIN_SCHEMA } },
     system: EXPLAIN_SYSTEM_PROMPT,
     messages: [
       {
@@ -385,12 +384,4 @@ app.post('/api/explain', async (c) => {
       emit({ type: 'error', error: apiErrorResponse('explain', error)[0].error })
     }
   })
-})
-
-// 声の聞き比べ用（/compare.html）
-registerCompareRoutes(app)
-
-serve({ fetch: app.fetch, port: PORT }, (info) => {
-  console.log(`API server: http://localhost:${info.port} (model: ${MODEL}, effort: ${EFFORT}, thinking: ${THINKING_ON ? 'on' : 'off'})`)
-  if (!hasCredentials) console.warn(`⚠ ${NO_KEY_MESSAGE}`)
 })

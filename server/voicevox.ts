@@ -3,7 +3,7 @@
  * ブラウザから直接つながず API サーバーを通すことで、タブレットからでも PC の VOICEVOX を使える。
  */
 
-const VOICEVOX_URL = (process.env.VOICEVOX_URL ?? 'http://127.0.0.1:50021').replace(/\/$/, '')
+const voicevoxUrl = () => (process.env.VOICEVOX_URL ?? 'http://127.0.0.1:50021').replace(/\/$/, '')
 
 export const VOICEVOX_DOWN_MESSAGE = 'VOICEVOX につながりません。VOICEVOX を起動してください。'
 
@@ -20,7 +20,7 @@ async function call(path: string, init?: RequestInit, signal?: AbortSignal): Pro
   let res: Response
   const timeout = AbortSignal.timeout(15000)
   try {
-    res = await fetch(`${VOICEVOX_URL}${path}`, { ...init, signal: signal ? AbortSignal.any([signal, timeout]) : timeout })
+    res = await fetch(`${voicevoxUrl()}${path}`, { ...init, signal: signal ? AbortSignal.any([signal, timeout]) : timeout })
   } catch (e) {
     if (signal?.aborted) throw e
     throw new VoicevoxUnavailableError(VOICEVOX_DOWN_MESSAGE)

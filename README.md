@@ -112,6 +112,43 @@ Google と Azure を使うには、`.env` にキーを書いて `npm run dev` �
 - 開発中（`npm run dev`）は Service Worker を使いません。公開版と同じ動きは `npm run build` のあと `npx vite preview` で確かめられます
 - アイコンの図柄は `public/icon.svg`。変えたら `python3 scripts/make-icons.py` で PNG を作り直します（Pillow が必要）
 
+## 公開する（Cloudflare Workers）
+
+画面（`dist/`）と API（`server/worker.ts`）を、Cloudflare Workers の 1 つのアドレスから出します。
+利用者は Cloudflare Access で絞ります。Access を通っていないリクエストは API が断るので（403）、
+Access の設定が済むまでは公開しても API のキーは使われません。
+
+公開版では VOICEVOX（手元の PC で動かすもの）と声の聞き比べは使えません。声は Azure と標準の声だけです。
+
+1. Cloudflare のアカウントを作る（無料）
+2. Cloudflare にログインする（ブラウザが開く）
+
+   ```bash
+   npx wrangler login
+   ```
+
+3. 公開する。終わると `https://lecture-reader.<アカウントのサブドメイン>.workers.dev` のアドレスが出る
+
+   ```bash
+   npm run deploy
+   ```
+
+4. `.env` のキー（`ANTHROPIC_API_KEY`・`AZURE_SPEECH_KEY`・`AZURE_SPEECH_REGION`）を Cloudflare に登録する。値は画面に出ない
+
+   ```bash
+   npm run deploy:secrets
+   ```
+
+5. ダッシュボードで Access を付ける: Workers & Pages → lecture-reader → Access → Protect this Worker behind Access → All traffic。
+   入れる人をメールアドレスで絞るときは、Zero Trust → Access → Applications でこのアプリのポリシーを編集する
+6. iPad の Safari で公開したアドレスを開き、ログインして「ホーム画面に追加」する
+
+あとで直したときは `npm run deploy` だけで公開し直せます。キーを変えたときは `npm run deploy:secrets` を実行します。
+
+- Cloudflare と同じ動きを手元で試すには `npm run dev:worker`（`http://localhost:8788`。手元では Access を確かめない）
+- 無料プランは 1 回のリクエストで使える計算時間が短い（通信を待つ時間は数えない）。
+  ダッシュボードのログで「CPU の上限を超えた」エラーが出るようなら、有料プラン（Workers Paid）にする
+
 ## 構成
 
 - `src/` … フロントエンド（React + Vite）
@@ -128,10 +165,15 @@ Google と Azure を使うには、`.env` にキーを書いて `npm run dev` �
   - `sw.js` Service Worker（画面の部品を保存する。/api/ は保存しない）
   - `icon.svg` / `icon-*.png` / `apple-touch-icon.png` アイコン
 - `server/` … API サーバー（Hono）。API キーをブラウザに渡さないために Claude の呼び出しはここで行う
+  - `app.ts` API の中身（読み取り・図の説明・声）
+  - `node.ts` 開発用の入口（`npm run dev`。VOICEVOX と声の聞き比べも使える）
+  - `worker.ts` 公開用の入口（Cloudflare Workers。Access を通ったリクエストだけ受ける）
   - `prompt.ts` 読み取り・図の説明の指示文
   - `voicevox.ts` VOICEVOX への中継
   - `azure.ts` Azure の音声合成への中継
   - `compareTts.ts` 声の聞き比べ用（VOICEVOX・Google・Azure）
+- `wrangler.jsonc` … Cloudflare Workers の設定
+- `scripts/` … `push-secrets.mjs`（`.env` のキーを Cloudflare に登録）、`make-icons.py`（アイコンの PNG を作る）
 
 ## 設定（.env）
 

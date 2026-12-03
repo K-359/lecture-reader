@@ -23,6 +23,21 @@
       ],
       "port": 4173,
       "autoPort": false
+    },
+    {
+      "name": "worker",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": [
+        "wrangler",
+        "dev",
+        "--port",
+        "8788"
+      ],
+      "port": 8788,
+      "autoPort": false,
+      "env": {
+        "WRANGLER_SEND_METRICS": "false"
+      }
     }
   ]
 }

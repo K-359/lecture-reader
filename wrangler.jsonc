@@ -1,0 +1,17 @@
+// Cloudflare Workers の設定（npm run deploy で公開する）
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lecture-reader",
+  "main": "server/worker.ts",
+  "compatibility_date": "2026-12-01",
+  // process.env でキーなどを読めるようにする
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    // npm run build の出力。HTML・JS・アイコン・pdf.js のファイルを Cloudflare がそのまま配る
+    "directory": "./dist",
+    // /api/ だけは Worker（server/worker.ts）で受ける
+    "run_worker_first": ["/api/*"]
+  },
+  // ダッシュボードでログを見られるようにする
+  "observability": { "enabled": true }
+}

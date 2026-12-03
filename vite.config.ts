@@ -45,12 +45,8 @@ function pdfjsAssets(): Plugin {
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => ({
   plugins: [react(), pdfjsAssets()],
-  build: {
-    rollupOptions: {
-      // 声の聞き比べページ（compare.html）もビルドに含める
-      input: { main: path.resolve(import.meta.dirname, 'index.html'), compare: path.resolve(import.meta.dirname, 'compare.html') },
-    },
-  },
+  // 声の聞き比べページ（compare.html）は開発中だけ使う（npm run dev で /compare.html を開く）。
+  // 公開版には API（/api/compare/）がないので、ビルドには含めない
   server: {
     port: 5175,
     strictPort: true,

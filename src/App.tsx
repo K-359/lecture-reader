@@ -61,6 +61,8 @@ function boxFrom(rect: DOMRect, x0: number, y0: number, x1: number, y1: number):
 const ZOOM_STEPS = [0.6, 0.75, 0.9, 1, 1.25, 1.5, 2, 2.5, 3]
 const RATE_MIN = 0.6
 const RATE_MAX = 2
+/** VOICEVOX は手元の PC で動かすものなので、開発中（npm run dev）だけ選べるようにする */
+const VOICEVOX_AVAILABLE = import.meta.env.DEV
 
 function loadNumber(key: string, fallback: number) {
   const v = Number(localStorage.getItem(key))
@@ -81,7 +83,8 @@ export default function App() {
   const [voiceMs, setVoiceMs] = useState<number | null>(null)
   const [engine, setEngine] = useState<VoiceEngine>(() => {
     const saved = localStorage.getItem('engine')
-    return saved === 'voicevox' || saved === 'browser' ? saved : 'azure'
+    if (saved === 'voicevox' && VOICEVOX_AVAILABLE) return saved
+    return saved === 'browser' ? saved : 'azure'
   })
   const [azureVoice, setAzureVoice] = useState(() => localStorage.getItem('azureVoice') ?? 'ja-JP-NanamiNeural')
   const [azureVoices, setAzureVoices] = useState<AzureVoice[]>([])
@@ -716,14 +719,16 @@ export default function App() {
                 ))}
               </select>
             )}
-            <button
-              type="button"
-              className={`btn toggle ${engine === 'voicevox' ? 'on' : ''}`}
-              aria-pressed={engine === 'voicevox'}
-              onClick={() => setEngine('voicevox')}
-            >
-              VOICEVOX
-            </button>
+            {VOICEVOX_AVAILABLE && (
+              <button
+                type="button"
+                className={`btn toggle ${engine === 'voicevox' ? 'on' : ''}`}
+                aria-pressed={engine === 'voicevox'}
+                onClick={() => setEngine('voicevox')}
+              >
+                VOICEVOX
+              </button>
+            )}
             {engine === 'voicevox' && styles.length > 0 && (
               <select
                 className="select"
