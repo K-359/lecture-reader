@@ -758,32 +758,10 @@ export default function App() {
         </header>
       )}
 
-      {chromeHidden && (
-        <div className="floating">
-          {status.kind === 'error' && <span className="badge error">{status.message}</span>}
-          {figure?.showing === 'summary' && (
-            <button type="button" className="btn" onClick={onDetailButton}>
-              くわしく
-            </button>
-          )}
-          {doc && (
-            <>
-              <button type="button" className="btn" aria-label="前のまとまりを読む" onClick={() => step(-1)}>
-                ▲
-              </button>
-              <button type="button" className="btn" aria-label="次のまとまりを読む" onClick={() => step(1)}>
-                ▼
-              </button>
-            </>
-          )}
-          {busy && (
-            <button type="button" className="btn stop" onClick={stop}>
-              ■ 止める
-            </button>
-          )}
-          <button type="button" className="btn" onClick={() => setChromeHidden(false)}>
-            メニュー（スペース）
-          </button>
+      {/* 全画面のときのエラーは、PDF の上の真ん中に出す（消えるまでの間だけ） */}
+      {chromeHidden && status.kind === 'error' && (
+        <div className="floating-status" role="alert">
+          <span className="badge error">{status.message}</span>
         </div>
       )}
 
@@ -858,6 +836,61 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* 全画面のときは PDF の上に何も重ねず、操作は下の帯 1 本にまとめる。
+          帯を上下 2 本にすると、4:3 の資料では PDF がかなり小さくなるため。
+          ボタンの位置は読み上げ中かどうかで変えない（見えにくい人が場所で覚えられるように） */}
+      {chromeHidden && (
+        <div className="edge-bar">
+          {doc ? (
+            <>
+              <div className="edge-group">
+                <button type="button" className="btn" onClick={() => step(-1)}>
+                  ▲ 前
+                </button>
+                <button type="button" className="btn" onClick={() => step(1)}>
+                  ▼ 次
+                </button>
+              </div>
+              <div className="edge-group">
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={onDetailButton}
+                  // 押せないときも場所は取っておき、ほかのボタンがずれないようにする
+                  style={{ visibility: figure?.showing === 'summary' ? 'visible' : 'hidden' }}
+                >
+                  くわしく
+                </button>
+                <button type="button" className="btn" onClick={() => sayParts(lastSpeechRef.current)} disabled={!text || busy}>
+                  もう一度
+                </button>
+                <button type="button" className="btn stop" onClick={stop} disabled={!busy}>
+                  ■ 止める
+                </button>
+              </div>
+              <div className="edge-group">
+                <button type="button" className="btn" aria-label="前のページ" onClick={() => goTo(pageNumber - 1)} disabled={pageNumber <= 1}>
+                  ◀
+                </button>
+                <span className="page-count" aria-live="polite">
+                  {pageNumber}/{numPages}
+                </span>
+                <button type="button" className="btn" aria-label="次のページ" onClick={() => goTo(pageNumber + 1)} disabled={pageNumber >= numPages}>
+                  ▶
+                </button>
+                <button type="button" className="btn" onClick={() => setChromeHidden(false)}>
+                  メニュー
+                </button>
+              </div>
+            </>
+          ) : (
+            <button type="button" className="btn edge-menu" onClick={() => setChromeHidden(false)}>
+              メニュー
+            </button>
+          )}
+        </div>
+      )}
 
       {!chromeHidden && (
         <footer className="reader" aria-live="polite">

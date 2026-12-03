@@ -6,27 +6,44 @@
 
 /* 上の操作バーと下の読み取り欄を隠したとき。PDF だけを画面いっぱいに出す */
 .app.chrome-hidden {
-  grid-template-rows: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
 }
 
 .hide-chrome {
   margin-left: auto;
 }
 
-/* メニューを隠している間だけ右上に出す */
-.floating {
-  position: fixed;
-  top: 12px;
-  right: 12px;
-  z-index: 10;
+/* 全画面のときに PDF の下に出す操作の帯。PDF には重ねない */
+.edge-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  background: #000;
+}
+
+.edge-group {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.floating .btn {
-  /* 白い PDF の上でも見分けがつくよう黒い縁を付ける */
-  box-shadow: 0 0 0 3px #000;
+.edge-bar .page-count {
+  min-width: 3.6em;
+}
+
+.edge-menu {
+  margin-left: auto;
+}
+
+.floating-status {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  z-index: 10;
+  transform: translateX(-50%);
+  pointer-events: none;
 }
 
 /* ---------- 上の操作バー ---------- */
@@ -351,4 +368,9 @@
     grid-row: auto;
     grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
   }
+}
+
+/* 全画面のときは PDF の周りの隙間もなくし、そのぶん PDF を大きく出す */
+.app.chrome-hidden .viewer {
+  padding: 0;
 }
