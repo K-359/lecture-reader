@@ -26,28 +26,65 @@ export async function readAt(
 /** 説明してほしい場所。point: クリックした点（その点にある図全体を説明）、rect: ドラッグで選んだ範囲 */
 export type ExplainTarget = ({ type: 'point'; x: number; y: number }) | ({ type: 'rect' } & Box)
 
-export type FigureKind = 'graph' | 'table' | 'flow' | 'diagram' | 'photo' | 'text' | 'other' | 'none'
+export type FigureKind = 'graph' | 'table' | 'flow' | 'diagram' | 'photo' | 'code' | 'text' | 'other' | 'none'
 
-export type Explanation = {
+/** くわしい説明の1文と、その文が話している部分の範囲 */
+export type ExplainStep = { text: string; box: Box | null }
+
+export type ExplainSummary = {
   kind: FigureKind
   /** 最初に読むひとこと */
   summary: string
-  /** 「くわしく」で読む説明。文章だけの範囲などでは空 */
-  detail: string
   /** 説明した図の範囲。分からなかったときは null */
   bbox: Box | null
 }
 
-export async function explainAt(images: CapturedImages, target: ExplainTarget, signal: AbortSignal): Promise<Explanation> {
+export type Explanation = ExplainSummary & {
+  /** 「くわしく」で読む説明。文章だけの範囲などでは空 */
+  steps: ExplainStep[]
+}
+
+type ExplainLine =
+  | ({ type: 'summary' } & ExplainSummary)
+  | ({ type: 'done' } & Explanation)
+  | { type: 'error'; error: string }
+
+/**
+ * 図を説明させる。ひとこと（summary）が先に届いたら onSummary を呼び、くわしい説明まで全部そろったら返す。
+ * 返事は1行1つの JSON（サーバーの /api/explain を参照）
+ */
+export async function explainAt(
+  images: CapturedImages,
+  target: ExplainTarget,
+  signal: AbortSignal,
+  onSummary?: (s: ExplainSummary) => void,
+): Promise<Explanation> {
   const res = await fetch('/api/explain', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...images, target }),
     signal,
   })
-  const data = (await res.json().catch(() => ({}))) as Partial<Explanation> & { error?: string }
-  if (!res.ok || typeof data.summary !== 'string') {
+  if (!res.ok || !res.body) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string }
     throw new Error(data.error ?? '図の説明を作れませんでした。')
   }
-  return { kind: data.kind ?? 'other', summary: data.summary, detail: data.detail ?? '', bbox: data.bbox ?? null }
+
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (value) buffer += value
+    let nl: number
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, nl).trim()
+      buffer = buffer.slice(nl + 1)
+      if (!line) continue
+      const msg = JSON.parse(line) as ExplainLine
+      if (msg.type === 'summary') onSummary?.(msg)
+      else if (msg.type === 'done') return msg
+      else throw new Error(msg.error)
+    }
+    if (done) throw new Error('図の説明を作れませんでした。')
+  }
 }

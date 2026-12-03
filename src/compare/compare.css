@@ -1,0 +1,180 @@
+/* 声の聞き比べページ。アプリと同じく、大きな文字と高いコントラストにする */
+.compare {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 24px 20px 64px;
+}
+
+.compare h1 {
+  margin: 0 0 8px;
+  font-size: 1.8rem;
+}
+
+.compare-head p {
+  margin: 0 0 12px;
+  color: var(--muted);
+}
+
+.compare strong {
+  color: var(--accent);
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.check input {
+  width: 28px;
+  height: 28px;
+  accent-color: var(--accent);
+}
+
+.check.small {
+  font-size: 0.85rem;
+}
+
+.check.small input {
+  width: 24px;
+  height: 24px;
+}
+
+.engines {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 20px 0;
+}
+
+.engine {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  padding: 16px;
+  background: var(--surface);
+  border: 2px solid var(--surface-2);
+  border-radius: 12px;
+}
+
+.engine.off {
+  opacity: 0.75;
+}
+
+.engine h2 {
+  margin: 0;
+  font-size: 1.2rem;
+}
+
+.engine .select {
+  width: 100%;
+}
+
+.stats {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.warn {
+  color: var(--danger);
+  font-size: 0.85rem;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.sentences {
+  display: grid;
+  gap: 16px;
+  margin: 20px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sentence {
+  padding: 16px;
+  background: var(--surface);
+  border-radius: 12px;
+}
+
+.sentence-head {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.sentence-text {
+  margin: 0;
+  font-size: 1.2rem;
+}
+
+.sentence-tools {
+  display: flex;
+  flex-shrink: 0;
+  gap: 8px;
+}
+
+.speakable {
+  margin: 6px 0 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.cells {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.cell {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  padding: 12px;
+  border: 2px solid var(--surface-2);
+  border-radius: 10px;
+}
+
+.cell.playing {
+  border-color: var(--accent);
+}
+
+.timing {
+  min-height: 2.6em;
+  font-size: 0.9rem;
+  line-height: 1.4;
+}
+
+.add {
+  display: grid;
+  gap: 8px;
+}
+
+.add textarea {
+  width: 100%;
+  padding: 12px;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 2px solid var(--muted);
+  border-radius: 10px;
+}
+
+@media (max-width: 800px) {
+  .engines,
+  .cells {
+    grid-template-columns: 1fr;
+  }
+}

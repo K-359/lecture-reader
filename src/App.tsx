@@ -1,19 +1,21 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react'
-import { explainAt, readAt, type ExplainTarget } from './lib/api'
+import { explainAt, readAt, type ExplainStep, type ExplainSummary, type ExplainTarget } from './lib/api'
 import { captureAround, captureRegion } from './lib/capture'
-import { figureAt, prefetchFigures } from './lib/figures'
 import { isCancelled, openPdf, pageAspect, renderPage, type PDFDocumentProxy, type PDFPageProxy } from './lib/pdf'
 import {
+  fetchAzureVoices,
   fetchVoicevoxStyles,
   speak,
   speechSupported,
   stopSpeech,
   unlockSpeech,
+  type AzureVoice,
   type VoiceEngine,
   type VoicevoxStyle,
 } from './lib/speech'
 import { toSpeakable } from './lib/speechText'
-import { findTextAt, pageHasText, prefetchText, type Box } from './lib/textLayer'
+import { indexNear, indexOfHit, readingItems, type ReadingItem } from './lib/readingOrder'
+import { findTextAt, pageHasText, prefetchText, type Box, type TextHit } from './lib/textLayer'
 import './App.css'
 
 type Status =
@@ -24,8 +26,17 @@ type Status =
 
 type Source = 'pdf' | 'ai' | 'figure'
 
-/** 説明した図。同じ図をもう一度押すか「くわしく」で detail を読む */
-type Figure = { pageNumber: number; box: Box | null; summary: string; detail: string; showing: 'summary' | 'detail' }
+/** 説明した図。同じ図をもう一度押すか「くわしく」で steps（くわしい説明）を読む */
+type Figure = {
+  pageNumber: number
+  box: Box | null
+  summary: string
+  steps: ExplainStep[]
+  showing: 'summary' | 'detail'
+}
+
+/** 読み上げる文の一部と、読んでいる間に光らせる範囲 */
+type Segment = { text: string; box: Box | null }
 
 /** これより動かしたらクリックではなく範囲選択とみなす（CSS ピクセル） */
 const DRAG_THRESHOLD = 10
@@ -68,13 +79,18 @@ export default function App() {
   const [result, setResult] = useState<{ source: Source; ms: number } | null>(null)
   /** クリックしてから声が出始めるまでの時間 */
   const [voiceMs, setVoiceMs] = useState<number | null>(null)
-  const [engine, setEngine] = useState<VoiceEngine>(() =>
-    localStorage.getItem('engine') === 'voicevox' ? 'voicevox' : 'browser',
-  )
+  const [engine, setEngine] = useState<VoiceEngine>(() => {
+    const saved = localStorage.getItem('engine')
+    return saved === 'voicevox' || saved === 'browser' ? saved : 'azure'
+  })
+  const [azureVoice, setAzureVoice] = useState(() => localStorage.getItem('azureVoice') ?? 'ja-JP-NanamiNeural')
+  const [azureVoices, setAzureVoices] = useState<AzureVoice[]>([])
   const [speaker, setSpeaker] = useState(() => loadNumber('speaker', 2))
   const [styles, setStyles] = useState<VoicevoxStyle[]>([])
   const [voiceNotice, setVoiceNotice] = useState('')
   const [highlights, setHighlights] = useState<Box[]>([])
+  /** 今まさに読んでいる行や図の部品。highlights の中でここだけ強く光らせる */
+  const [focus, setFocus] = useState<Box | null>(null)
   const [marker, setMarker] = useState<{ x: number; y: number } | null>(null)
   const [figure, setFigure] = useState<Figure | null>(null)
   /** ドラッグで選んでいる範囲 */
@@ -91,10 +107,37 @@ export default function App() {
   const dragRef = useRef<{ id: number; x0: number; y0: number; active: boolean } | null>(null)
   /** ドラッグを終えた直後の click は、クリックとして扱わない */
   const suppressClickRef = useRef(false)
+  /** ↓↑キーで順に読むときの、今読んでいる場所（ページと、そのページの「読むもの」の何番目か） */
+  const cursorRef = useRef<{ pageNumber: number; index: number } | null>(null)
+  /** ↓↑を続けて押したとき、前の押下の位置が決まってから次を決める */
+  const navRef = useRef<Promise<void>>(Promise.resolve())
+  const pageNumberRef = useRef(pageNumber)
+  /** 最後に読み上げたもの（「もう一度」で、光らせ方も含めて読み直す） */
+  const lastSpeechRef = useRef<Segment[]>([])
+  useEffect(() => {
+    pageNumberRef.current = pageNumber
+  }, [pageNumber])
 
   useEffect(() => localStorage.setItem('rate', String(rate)), [rate])
   useEffect(() => localStorage.setItem('engine', engine), [engine])
   useEffect(() => localStorage.setItem('speaker', String(speaker)), [speaker])
+  useEffect(() => localStorage.setItem('azureVoice', azureVoice), [azureVoice])
+
+  // Azure を選んだら声の一覧を取る
+  useEffect(() => {
+    if (engine !== 'azure') return
+    let alive = true
+    fetchAzureVoices()
+      .then((list) => {
+        if (!alive) return
+        setAzureVoices(list)
+        setVoiceNotice('')
+      })
+      .catch((e: unknown) => alive && setVoiceNotice(e instanceof Error ? e.message : String(e)))
+    return () => {
+      alive = false
+    }
+  }, [engine])
 
   // VOICEVOX を選んだら話者の一覧を取る
   useEffect(() => {
@@ -155,7 +198,6 @@ export default function App() {
     void doc.getPage(pageNumber).then((p) => {
       if (!alive) return
       prefetchText(p)
-      prefetchFigures(p)
       setPage(p)
     })
     return () => {
@@ -183,24 +225,56 @@ export default function App() {
   const stop = useCallback(() => {
     abortRef.current?.abort()
     stopSpeech()
+    setFocus(null)
     setStatus({ kind: 'idle' })
   }, [])
 
-  const say = useCallback(
-    (t: string, startedAt = performance.now()) => {
+  /**
+   * いくつかの部分に分けて読み上げ、読んでいる部分の範囲を光らせる。
+   * 部分ごとに読み方に直してからつなぎ、つないだ文字列の何文字目からがどの部分かを覚えておく。
+   * 読み上げ側が「今ここを読み始めた」と知らせてきたら、その位置を含む部分を光らせる
+   */
+  const sayParts = useCallback(
+    (segments: Segment[], startedAt = performance.now()) => {
+      lastSpeechRef.current = segments
+      const parts = segments.map((seg) => ({ ...seg, text: toSpeakable(seg.text) })).filter((seg) => seg.text)
+      let joined = ''
+      const starts: number[] = []
+      for (const part of parts) {
+        // 英数字どうしがくっつかないように、間に空白を入れる（日本語の間には入れない）
+        if (/[A-Za-z0-9]$/.test(joined) && /^[A-Za-z0-9]/.test(part.text)) joined += ' '
+        starts.push(joined.length)
+        joined += part.text
+      }
       setStatus({ kind: 'speaking' })
       setVoiceMs(null)
       setVoiceNotice('')
-      speak(toSpeakable(t), {
+      setFocus(null)
+      speak(joined, {
         engine,
         rate,
         speaker,
+        azureVoice,
+        marks: starts,
         onStart: () => setVoiceMs(performance.now() - startedAt),
-        onEnd: () => setStatus((s) => (s.kind === 'speaking' ? { kind: 'idle' } : s)),
+        onProgress: (offset) => {
+          let i = 0
+          while (i + 1 < starts.length && starts[i + 1] <= offset) i++
+          setFocus(parts[i]?.box ?? null)
+        },
+        onEnd: () => {
+          setFocus(null)
+          setStatus((s) => (s.kind === 'speaking' ? { kind: 'idle' } : s))
+        },
         onFallback: (message) => setVoiceNotice(`${message}（ブラウザの声で読みます）`),
       })
     },
-    [engine, rate, speaker],
+    [engine, rate, speaker, azureVoice],
+  )
+
+  const say = useCallback(
+    (t: string, startedAt = performance.now()) => sayParts([{ text: t, box: null }], startedAt),
+    [sayParts],
   )
 
   /** 前の読み取りと読み上げを止めて、新しい読み取りを始める */
@@ -211,6 +285,7 @@ export default function App() {
     const controller = new AbortController()
     abortRef.current = controller
     setVoiceMs(null)
+    setFocus(null)
     setStatus({ kind: 'reading' })
     return { controller, startedAt: performance.now() }
   }
@@ -220,35 +295,85 @@ export default function App() {
     setStatus({ kind: 'error', message: err instanceof Error ? err.message : '読み取りに失敗しました。' })
   }
 
-  /** 図を説明させ、まずひとこと（summary）を読む */
+  /**
+   * 図を説明させ、まずひとこと（summary）を読む。ひとことはくわしい説明より先に届くので、届いた時点で読み始める。
+   * 図の範囲は AI が答える（範囲を選んだときは、選んだ範囲）
+   */
   const explain = async (
     p: PDFPageProxy,
     target: ExplainTarget,
     controller: AbortController,
     startedAt: number,
-    /** PDF から推定した図の範囲。あればモデルの返す範囲より正確なので、こちらで囲む */
-    region: Box | null = null,
+    opts: {
+      pageNum?: number
+      /** 読み上げの前に言う言葉（「5ページ目です。」など） */
+      prefix?: string
+    } = {},
   ) => {
+    const pageNum = opts.pageNum ?? pageNumber
     const images = target.type === 'point' ? await captureAround(p, target.x, target.y) : await captureRegion(p, target)
-    const ex = await explainAt(images, target, controller.signal)
+    let spoken = false
+    const showSummary = (ex: ExplainSummary) => {
+      if (controller.signal.aborted || spoken) return
+      spoken = true
+      setMarker(null)
+      setSelection(null)
+      setHighlights(ex.bbox ? [ex.bbox] : [])
+      setText(ex.summary)
+      setResult({ source: 'figure', ms: performance.now() - startedAt })
+      const segments: Segment[] = [{ text: ex.summary, box: null }]
+      if (opts.prefix) segments.unshift({ text: opts.prefix, box: null })
+      sayParts(segments, startedAt)
+    }
+    const ex = await explainAt(images, target, controller.signal, showSummary)
     if (controller.signal.aborted) return
-    const box = target.type === 'point' ? (region ?? ex.bbox) : ex.bbox
-    setFigure(ex.detail ? { pageNumber, box, summary: ex.summary, detail: ex.detail, showing: 'summary' } : null)
-    setSelection(null)
-    setHighlights(box ? [box] : [])
-    setText(ex.summary)
-    setResult({ source: 'figure', ms: performance.now() - startedAt })
-    say(ex.summary, startedAt)
+    showSummary(ex)
+    setFigure(
+      ex.steps.length > 0
+        ? { pageNumber: pageNum, box: ex.bbox, summary: ex.summary, steps: ex.steps, showing: 'summary' }
+        : null,
+    )
   }
 
-  /** 説明した図の、くわしい説明を読む */
+  /** AI（VLM）で (x, y) の文字を書き起こして読む。スキャンした PDF や、文字化けしているとき */
+  const readByAI = async (
+    p: PDFPageProxy,
+    x: number,
+    y: number,
+    controller: AbortController,
+    startedAt: number,
+    opts: { boxes?: Box[]; prefix?: string } = {},
+  ) => {
+    if (opts.boxes) setHighlights(opts.boxes)
+    const read = await readAt(await captureAround(p, x, y), x, y, 'block', controller.signal)
+    if (controller.signal.aborted) return
+    setFigure(null)
+    setText(read)
+    setResult({ source: 'ai', ms: performance.now() - startedAt })
+    say((opts.prefix ?? '') + read, startedAt)
+  }
+
+  /** PDF の文字データから取り出したまとまりを読む。読んでいる行を光らせる */
+  const readHit = (hit: TextHit, startedAt: number, prefix = '') => {
+    setFigure(null)
+    setMarker(null)
+    setSelection(null)
+    setText(hit.text)
+    setHighlights(hit.boxes)
+    setResult({ source: 'pdf', ms: performance.now() - startedAt })
+    const segments: Segment[] = hit.lines.map((line, i) => ({ text: line, box: hit.boxes[i] ?? null }))
+    if (prefix) segments.unshift({ text: prefix, box: null })
+    sayParts(segments, startedAt)
+  }
+
+  /** 説明した図の、くわしい説明を読む。読んでいる文が話している部品を光らせる */
   const showDetail = (f: Figure, startedAt = performance.now()) => {
     setFigure({ ...f, showing: 'detail' })
     setMarker(null)
     setSelection(null)
     setHighlights(f.box ? [f.box] : [])
-    setText(f.detail)
-    say(f.detail, startedAt)
+    setText(f.steps.map((st) => st.text).join(''))
+    sayParts(f.steps, startedAt)
   }
 
   const onDetailButton = () => {
@@ -273,41 +398,36 @@ export default function App() {
     setHighlights([])
     setSelection(null)
     try {
-      // 押した場所が図の中か（図の中のラベルを押したときも、図の説明にする）
-      const region = await figureAt(page, x, y)
+      // 押した場所に文字があれば、PDF の文字データからまとまりを探して読む（一瞬で返る）。
+      // 図の中のラベルを押したときも、そのラベルを読む（図全体の説明は、図の余白を押すかドラッグで囲む）
+      const hit = await findTextAt(page, x, y, 'block').catch(() => null)
       if (controller.signal.aborted) return
-      // 図の外なら、PDF の文字データからまとまりを探して読む（一瞬で返る）
-      if (!region) {
-        const hit = await findTextAt(page, x, y, 'block').catch(() => null)
-        if (controller.signal.aborted) return
-        if (hit) {
-          setFigure(null)
-          setText(hit.text)
-          setHighlights(hit.boxes)
-          setResult({ source: 'pdf', ms: performance.now() - startedAt })
-          say(hit.text, startedAt)
-          return
-        }
+      if (hit) {
+        const items = await readingItems(page).catch(() => [])
+        const index = indexOfHit(items, hit)
+        cursorRef.current = { pageNumber, index: index >= 0 ? index : indexNear(items, x, y) }
+        // 文字化けしていたら、場所はそのままに AI で書き起こす
+        if (hit.garbled) await readByAI(page, x, y, controller, startedAt, { boxes: hit.boxes })
+        else readHit(hit, startedAt)
+        return
       }
       // 説明したばかりの図をもう一度押したら、くわしい説明を読む
       if (figure?.pageNumber === pageNumber && figure.showing === 'summary' && figure.box && inside(figure.box, x, y)) {
         showDetail(figure, startedAt)
         return
       }
-      // 図の上、または文字データのあるページで文字のない場所を押したときは、図を説明する
-      if (region || (await pageHasText(page).catch(() => false))) {
+      // ↓を押したら、押した場所の次から読む
+      void readingItems(page).then((items) => {
+        if (!controller.signal.aborted) cursorRef.current = { pageNumber, index: indexNear(items, x, y) }
+      })
+      // 文字データのあるページで文字のない場所（図の余白や、貼られた画像の上）を押したときは、図を説明する
+      if (await pageHasText(page).catch(() => false)) {
         if (controller.signal.aborted) return
-        await explain(page, { type: 'point', x, y }, controller, startedAt, region)
+        await explain(page, { type: 'point', x, y }, controller, startedAt)
         return
       }
-      // 文字データがない（スキャンした）PDF や、文字化けしているときは VLM で書き起こす
-      const images = await captureAround(page, x, y)
-      const read = await readAt(images, x, y, 'block', controller.signal)
-      if (controller.signal.aborted) return
-      setFigure(null)
-      setText(read)
-      setResult({ source: 'ai', ms: performance.now() - startedAt })
-      say(read, startedAt)
+      // 文字データがない（スキャンした）PDF は VLM で書き起こす
+      await readByAI(page, x, y, controller, startedAt)
     } catch (err) {
       fail(controller, err)
     }
@@ -345,6 +465,10 @@ export default function App() {
     const box = boxFrom(e.currentTarget.getBoundingClientRect(), d.x0, d.y0, e.clientX, e.clientY)
     setSelection(box)
     const { controller, startedAt } = begin()
+    void readingItems(page).then((items) => {
+      const index = indexNear(items, (box.left + box.right) / 2, (box.top + box.bottom) / 2)
+      if (!controller.signal.aborted) cursorRef.current = { pageNumber, index }
+    })
     try {
       await explain(page, { type: 'rect', ...box }, controller, startedAt)
     } catch (err) {
@@ -358,10 +482,96 @@ export default function App() {
   }
 
   const numPages = doc?.numPages ?? 0
+
+  // ---------- ↓↑キーで、次・前のまとまりを読む ----------
+
+  /** 「読むもの」を1つ読む。文字ならそのまま、画像なら AI に説明させる */
+  const readItem = async (p: PDFPageProxy, pageNum: number, item: ReadingItem, prefix: string) => {
+    const { controller, startedAt } = begin()
+    setMarker(null)
+    setFigure(null)
+    if (item.type === 'text' && !item.garbled) {
+      readHit(item, startedAt, prefix)
+      return
+    }
+    try {
+      if (item.type === 'text') {
+        // 文字化けしたまとまりは、その1行目のあたりを AI で書き起こす
+        const first = item.boxes[0]
+        const x = (item.box.left + item.box.right) / 2
+        await readByAI(p, x, (first.top + first.bottom) / 2, controller, startedAt, { boxes: item.boxes, prefix })
+        return
+      }
+      setHighlights([])
+      setSelection(item.box)
+      await explain(p, { type: 'rect', ...item.box }, controller, startedAt, { pageNum, prefix })
+    } catch (err) {
+      fail(controller, err)
+    }
+  }
+
+  const stepNow = async (dir: 1 | -1) => {
+    if (!doc) return
+    const cur = cursorRef.current
+    let n = cur?.pageNumber ?? pageNumberRef.current
+    let p = await doc.getPage(n)
+    let items = await readingItems(p)
+    if (items.length === 0) {
+      say('このページは順に読めません。読みたい場所を押してください。')
+      return
+    }
+    let index = cur ? cur.index + dir : dir === 1 ? 0 : items.length - 1
+    let turned = false
+    // ページの終わりまで来たら、次（前）のページへ進む
+    while (index < 0 || index >= items.length) {
+      n += dir
+      if (n < 1 || n > doc.numPages) {
+        say(dir === 1 ? '最後のページの終わりです。' : '最初のページの始めです。')
+        return
+      }
+      p = await doc.getPage(n)
+      items = await readingItems(p)
+      turned = true
+      if (items.length === 0) {
+        cursorRef.current = null
+        setPageNumber(n)
+        say(`${n}ページ目です。このページは順に読めません。読みたい場所を押してください。`)
+        return
+      }
+      index = dir === 1 ? 0 : items.length - 1
+    }
+    cursorRef.current = { pageNumber: n, index }
+    if (turned) {
+      setSelection(null)
+      setPageNumber(n)
+    }
+    void readItem(p, n, items[index], turned ? `${n}ページ目です。` : '')
+  }
+
+  const step = (dir: 1 | -1) => {
+    unlockSpeech()
+    navRef.current = navRef.current.then(() => stepNow(dir)).catch(() => undefined)
+  }
+  const stepRef = useRef(step)
+  useEffect(() => {
+    stepRef.current = step
+  })
+
+  // 読んでいる場所が画面の外にあれば、見える所までスクロールする（拡大しているとき）
+  useEffect(() => {
+    const viewer = viewerRef.current
+    // 今読んでいる部分を優先して見せる
+    const el = viewer?.querySelector('.highlight.focus') ?? viewer?.querySelector('.highlight, .selection')
+    if (!el) return
+    const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: smooth ? 'smooth' : 'auto' })
+  }, [highlights, selection, focus])
+
   const goTo = useCallback(
     (n: number) => {
       if (n < 1 || n > numPages) return
       stop()
+      cursorRef.current = null
       setMarker(null)
       setHighlights([])
       setFigure(null)
@@ -386,6 +596,11 @@ export default function App() {
       if (e.target instanceof HTMLInputElement) return
       if (e.key === 'ArrowLeft' || e.key === 'PageUp') goTo(pageNumber - 1)
       else if (e.key === 'ArrowRight' || e.key === 'PageDown') goTo(pageNumber + 1)
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        // 矢印キーでページがスクロールしないようにする（読む場所へは自動でスクロールする）
+        e.preventDefault()
+        stepRef.current(e.key === 'ArrowDown' ? 1 : -1)
+      }
       else if (e.key === 'Escape') stop()
     }
     window.addEventListener('keydown', onKey)
@@ -481,6 +696,28 @@ export default function App() {
             </button>
             <button
               type="button"
+              className={`btn toggle ${engine === 'azure' ? 'on' : ''}`}
+              aria-pressed={engine === 'azure'}
+              onClick={() => setEngine('azure')}
+            >
+              Azure
+            </button>
+            {engine === 'azure' && azureVoices.length > 0 && (
+              <select
+                className="select"
+                aria-label="Azure の声"
+                value={azureVoice}
+                onChange={(e) => setAzureVoice(e.target.value)}
+              >
+                {azureVoices.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
               className={`btn toggle ${engine === 'voicevox' ? 'on' : ''}`}
               aria-pressed={engine === 'voicevox'}
               onClick={() => setEngine('voicevox')}
@@ -529,6 +766,16 @@ export default function App() {
               くわしく
             </button>
           )}
+          {doc && (
+            <>
+              <button type="button" className="btn" aria-label="前のまとまりを読む" onClick={() => step(-1)}>
+                ▲
+              </button>
+              <button type="button" className="btn" aria-label="次のまとまりを読む" onClick={() => step(1)}>
+                ▼
+              </button>
+            </>
+          )}
           {busy && (
             <button type="button" className="btn stop" onClick={stop}>
               ■ 止める
@@ -557,7 +804,7 @@ export default function App() {
             {highlights.map((b, i) => (
               <div
                 key={i}
-                className="highlight"
+                className={`highlight ${result?.source === 'figure' ? 'figure' : ''} ${focus ? 'dim' : ''}`}
                 style={{
                   left: `${b.left * 100}%`,
                   top: `${b.top * 100}%`,
@@ -567,6 +814,18 @@ export default function App() {
                 aria-hidden="true"
               />
             ))}
+            {focus && (
+              <div
+                className="highlight focus"
+                style={{
+                  left: `${focus.left * 100}%`,
+                  top: `${focus.top * 100}%`,
+                  width: `${(focus.right - focus.left) * 100}%`,
+                  height: `${(focus.bottom - focus.top) * 100}%`,
+                }}
+                aria-hidden="true"
+              />
+            )}
             {selection && (
               <div
                 className={`selection ${status.kind === 'reading' ? 'pulse' : ''}`}
@@ -592,8 +851,9 @@ export default function App() {
             <p>講義資料のPDFを開いてください。</p>
             <p>ここにファイルを落としても開けます。</p>
             <p>開いたら、読みたい場所をクリック（タップ）すると読み上げます。</p>
-            <p>図やグラフを押すと、何の図かをひとことで説明します。もう一度押すと、くわしく説明します。</p>
+            <p>図やグラフの文字のない所を押すと、何の図かをひとことで説明します。もう一度押すと、くわしく説明します。</p>
             <p>説明してほしい所をドラッグで囲むと、その範囲だけを説明します。</p>
+            <p>↓キー（▼ 次）で次のまとまり、↑キー（▲ 前）で前のまとまりを読みます。</p>
             <p>スペースキーで、上と下のメニューを隠して画面を広く使えます。</p>
           </div>
         )}
@@ -622,11 +882,17 @@ export default function App() {
           )}
           <div className="reader-actions">
             {figure?.showing === 'summary' && (
-              <button type="button" className="btn primary" onClick={onDetailButton}>
+              <button type="button" className="btn primary wide" onClick={onDetailButton}>
                 くわしく
               </button>
             )}
-            <button type="button" className="btn" onClick={() => say(text)} disabled={!text || busy}>
+            <button type="button" className="btn" onClick={() => step(-1)} disabled={!doc}>
+              ▲ 前
+            </button>
+            <button type="button" className="btn" onClick={() => step(1)} disabled={!doc}>
+              ▼ 次
+            </button>
+            <button type="button" className="btn" onClick={() => sayParts(lastSpeechRef.current)} disabled={!text || busy}>
               もう一度
             </button>
             <button type="button" className="btn stop" onClick={stop} disabled={!busy}>

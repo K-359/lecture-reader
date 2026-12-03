@@ -2,7 +2,7 @@ import { cp, readFile, stat } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import react from '@vitejs/plugin-react'
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig, loadEnv, type Plugin } from 'vite'
 
 /**
  * pdf.js が実行中に読みに行くファイル（日本語の文字の対応表 CMap、標準フォント、画像の復号用 wasm、色の ICC）を
@@ -43,15 +43,22 @@ function pdfjsAssets(): Plugin {
 }
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [react(), pdfjsAssets()],
+  build: {
+    rollupOptions: {
+      // 声の聞き比べページ（compare.html）もビルドに含める
+      input: { main: path.resolve(import.meta.dirname, 'index.html'), compare: path.resolve(import.meta.dirname, 'compare.html') },
+    },
+  },
   server: {
     port: 5175,
     strictPort: true,
     // タブレットから同じ Wi-Fi で開けるように
     host: true,
     proxy: {
-      '/api': 'http://localhost:8787',
+      // API サーバーと同じく .env の API_PORT を読む
+      '/api': `http://localhost:${loadEnv(mode, process.cwd(), '').API_PORT || 8787}`,
     },
   },
-})
+}))

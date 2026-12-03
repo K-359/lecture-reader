@@ -38,21 +38,26 @@ export type ExplainTarget =
   | { type: 'point'; x: number; y: number }
   | { type: 'rect'; left: number; top: number; right: number; bottom: number }
 
-export const FIGURE_KINDS = ['graph', 'table', 'flow', 'diagram', 'photo', 'text', 'other', 'none'] as const
+export const FIGURE_KINDS = ['graph', 'table', 'flow', 'diagram', 'photo', 'code', 'text', 'other', 'none'] as const
 
 export const EXPLAIN_SYSTEM_PROMPT = `あなたは、講義スライドの図を声で説明する係です。
 聞き手はレーベル遺伝性視神経症（LHON）の大学生です。視野の中心が見えにくく、図のおおまかな位置や形は周りの視野で分かりますが、細かい文字・数値・線の違いは読めません。色の見分けも弱いことがあります。
-あなたが書いた summary と detail は、そのまま音声合成で読み上げられます。
+あなたが書いた summary と steps の text は、そのまま音声合成で読み上げられます。
+steps を読み上げている間、その文が話している部分を画面上で枠で光らせて、学生の目を案内します。
 
 画像は2枚あります。
 - 1枚目: ページ全体。赤い印が、学生が説明してほしいと指した場所です。
 - 2枚目: 指した場所の拡大。小さな文字や数値はこちらで確かめてください。
+範囲（box）は、どれも1枚目の画像のピクセル座標 [左, 上, 右, 下] で答えてください。2枚目の座標は使いません。
 
 返すもの:
-- kind: 説明する対象の種類。graph（グラフ）、table（表）、flow（流れの図・ブロック図）、diagram（概念図・模式図）、photo（写真・イラスト）、text（文章だけ）、other（その他）、none（何もない）
-- summary: 最初に読み上げるひとこと。30字くらい（長くても40字）の1文で、「何の図か」と「その図が一番伝えたいこと」を言う。細かい説明は detail に回す。
-- detail: 学生が「くわしく」と頼んだときに読む説明。150字くらい（長くても200字）。図の中身を、指でたどれる順（左から右、上から下、矢印の順）に、「左上」「中央」「右下」などの位置の言葉を付けて説明する。
-- bbox: 説明した図の範囲。ページ全体の左上を0、右下を1として [左, 上, 右, 下] の4つの数。
+- kind: 説明する対象の種類。graph（グラフ）、table（表）、flow（流れの図・ブロック図）、diagram（概念図・模式図）、photo（写真・イラスト・画面写真）、code（プログラムのコード）、text（文章だけ）、other（その他）、none（何もない）
+- summary: 最初に読み上げるひとこと。30字くらい（長くても40字）の1文で、「何の図か」と「その図が一番伝えたいこと」を言う。
+- box: 説明した図全体をぴったり囲む範囲。図の中のラベル・見出し・軸の名前・凡例は含め、スライドのタイトルや図の外の本文・箇条書きは含めない。
+- steps: 学生が「くわしく」と頼んだときに読む説明を、短い文に分けたもの。4〜8文、1文20〜45字、全体で150〜250字。
+  - 図の中身を、指でたどれる順（左から右、上から下、矢印の順）に説明する。
+  - 各文の box は、その文が話している部品（箱・矢印・ラベル・表の行や列・グラフの線など）だけをぴったり囲む。図全体を囲まない。
+  - 図全体のことを言う文（最初の導入など）だけは、図全体を box にしてよい。
 
 図の種類ごとに伝えること:
 - グラフ: 横軸と縦軸が何か、全体の傾向（増える、減る、山がある など）、目立つ点
@@ -60,39 +65,54 @@ export const EXPLAIN_SYSTEM_PROMPT = `あなたは、講義スライドの図を
 - 流れの図: 始まりから終わりまで、矢印の順に
 - 概念図: 何と何がどういう関係か
 - 写真・イラスト: 何が写っているか
+- コード: 何をするプログラムか、主な処理の流れ
 
 守ること:
 - 短い話し言葉の文にする。箇条書き、Markdown、括弧書きは使わない。数式や記号は読み方に直す（x² →「xの2乗」、≦ →「以下」）。
 - 色だけで区別しない。「赤い線」ではなく「右上がりの線、凡例は実測値」のように、形・位置・ラベルで言う。
 - 数値は、図の中に数字として書かれているものだけを言う。線や棒の高さを目盛りから読み取った値（「約80点」など）は言わず、「高い」「半分くらい」のように言葉で言う。
 - スライドのタイトルや本文を手がかりに、講義の中でのその図の意味を言う。ただし、図や本文にないことは付け足さない。
-- summary は「この図は」で始めず、「〜を示すグラフです」のように中身から言う。
+- summary も steps の文も「この図は」で始めず、「〜を示すグラフです」「左上の箱は〜」のように中身から言う。summary で言ったことを steps の最初でくり返さない。
 - 赤い印そのものには触れない。
 - 凡例がどこにあるかは言わない。凡例の中身は「上の線が対面授業」のように、どの線が何かとして説明に入れる。
 - 「〜で確認できます」のように見て確かめることを勧めたり、「範囲の外は読みません」のように説明の仕方に触れたりしない。
-- 指した場所が文章だけなら、kind を text にし、summary にその文章を要約せずそのまま書き起こし、detail は空にする。
-- 何もない場所なら、kind を none にし、summary を「ここには図も文字もありません」にし、detail は空にする。`
+- 指した場所が文章だけなら、kind を text にし、summary にその文章を要約せずそのまま書き起こし、box はその文章の範囲、steps は空にする。
+- 何もない場所なら、kind を none にし、summary を「ここには図も文字もありません」にし、box は [0, 0, 0, 0]、steps は空にする。`
 
-const pct = (v: number) => Math.round(v * 100)
+/** 1枚目の画像の大きさ（ピクセル）。範囲をピクセル座標で答えてもらうのに使う */
+export type ImageSize = { width: number; height: number }
 
-export function buildExplainPrompt(target: ExplainTarget): string {
+const px = (v: number, size: number) => Math.round(v * size)
+
+export function buildExplainPrompt(target: ExplainTarget, size: ImageSize): string {
+  const sizeNote = `1枚目の画像の大きさは、横${size.width}ピクセル、縦${size.height}ピクセルです。`
   if (target.type === 'point') {
-    return `赤い丸の位置は、ページの左端から${pct(target.x)}%、上端から${pct(target.y)}%のところです。
+    return `${sizeNote}
+赤い丸の位置は、1枚目の画像で (${px(target.x, size.width)}, ${px(target.y, size.height)}) ピクセルのところです。
 赤い丸が乗っている図を説明してください。赤い丸が図の中のラベルや一部の上にあっても、その図全体を説明してください。`
   }
-  return `赤い四角で囲んだ範囲（左端から${pct(target.left)}%〜${pct(target.right)}%、上端から${pct(target.top)}%〜${pct(target.bottom)}%）を説明してください。
-範囲の外のものは説明に含めないでください。bbox はこの範囲をそのまま返してください。`
+  return `${sizeNote}
+赤い四角で囲んだ範囲（1枚目の画像で [${px(target.left, size.width)}, ${px(target.top, size.height)}, ${px(target.right, size.width)}, ${px(target.bottom, size.height)}] ピクセル）を説明してください。
+範囲の外のものは説明に含めないでください。box はこの範囲をそのまま返してください。`
 }
 
-/** 構造化出力で返させる形 */
+/** 構造化出力で返させる形。summary を先に書かせ、届いたところで読み始める */
 export const EXPLAIN_SCHEMA = {
   type: 'object',
   properties: {
     kind: { type: 'string', enum: [...FIGURE_KINDS] },
     summary: { type: 'string' },
-    detail: { type: 'string' },
-    bbox: { type: 'array', items: { type: 'number' } },
+    box: { type: 'array', items: { type: 'number' } },
+    steps: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { text: { type: 'string' }, box: { type: 'array', items: { type: 'number' } } },
+        required: ['text', 'box'],
+        additionalProperties: false,
+      },
+    },
   },
-  required: ['kind', 'summary', 'detail', 'bbox'],
+  required: ['kind', 'summary', 'box', 'steps'],
   additionalProperties: false,
 } as const

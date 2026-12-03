@@ -25,4 +25,8 @@ dist-ssr
 
 .env
 .env.local
-compare/
+# 手元で声や検出を比べた作業ファイル（ルートの compare/ だけ。src/compare/ は聞き比べページなので含めない）
+/compare/
+
+# 動作確認に使う実際の講義資料（著作物なので公開しない）
+samples/private/

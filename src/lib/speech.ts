@@ -2,17 +2,30 @@
  * 読み上げ。2種類の声を切り替えられる。
  * - browser: ブラウザ内蔵の音声合成（Web Speech API）。待ち時間がほぼない
  * - voicevox: API サーバー経由の VOICEVOX。日本語が自然だが、1文ごとに合成の待ちがある
+ * - azure: API サーバー経由の Azure AI Speech。日本語が自然で、合成も速い（1文 0.3 秒ほど）
  */
 
-export type VoiceEngine = 'browser' | 'voicevox'
+export type VoiceEngine = 'browser' | 'voicevox' | 'azure'
 
 export type SpeakOptions = {
   engine: VoiceEngine
   rate: number
   /** VOICEVOX のスタイル ID */
   speaker: number
+  /** Azure の声（例: ja-JP-NanamiNeural） */
+  azureVoice: string
   /** 声が出始めたとき */
   onStart?: () => void
+  /**
+   * 読んでいる場所が進んだとき。読み上げる文字列の中で、今読み始めた部分の先頭の位置（文字の番号）。
+   * 読んでいる行や図の部品を光らせるのに使う
+   */
+  onProgress?: (offset: number) => void
+  /**
+   * 光らせる部分が切り替わる位置（文字の番号）。VOICEVOX・Azure では1つの区切りの中に行の切れ目があると、
+   * 音声の長さを文字数で割って、その位置を読むころに onProgress を呼ぶ（だいたいの時刻）
+   */
+  marks?: number[]
   /** 読み終わった、または止めたとき */
   onEnd: () => void
   /** VOICEVOX が使えず、ブラウザの声に切り替えたとき */
@@ -119,11 +132,21 @@ function splitText(text: string, voicevox: boolean): string[] {
   return parts.flatMap(splitShort).filter((p) => p.trim().length > 0)
 }
 
+/**
+ * アプリが最初に合成する「かたまり」（声が出るまでの時間は、これの合成時間で決まる）。
+ * 声の聞き比べで、エンジンごとの「声が出るまで」を同じ条件で測るのに使う
+ */
+export function firstChunkOf(text: string): string {
+  return splitText(text, true)[0] ?? text
+}
+
 let session = 0
 /** 読み上げを止めたら、まだ返ってきていない VOICEVOX への依頼も取り消す */
 let sessionAbort = new AbortController()
 let audioCtx: AudioContext | null = null
 let currentSource: AudioBufferSourceNode | null = null
+/** 区切りの途中で光らせる部分を進めるためのタイマー。止めたら取り消す */
+let markTimers: number[] = []
 
 function getAudioContext(): AudioContext {
   audioCtx ??= new AudioContext()
@@ -155,20 +178,35 @@ export function stopSpeech() {
   if (speechSupported) speechSynthesis.cancel()
   currentSource?.stop()
   currentSource = null
+  markTimers.forEach((t) => clearTimeout(t))
+  markTimers = []
+}
+
+/** 区切った部分それぞれが、元の文字列の何文字目から始まるか（区切った部分は元の文字列の一部をそのまま切り出したもの） */
+function startsOf(text: string, parts: string[]): number[] {
+  let cursor = 0
+  return parts.map((part) => {
+    const at = text.indexOf(part, cursor)
+    if (at < 0) return cursor
+    cursor = at + part.length
+    return at
+  })
 }
 
 export function speak(text: string, opts: SpeakOptions) {
   stopSpeech()
+  // Azure は文全体でも速く合成できるので、VOICEVOX のように細かく切らず1文ずつにする（抑揚が自然になる）
   const parts = splitText(text, opts.engine === 'voicevox')
   if (parts.length === 0) {
     opts.onEnd()
     return
   }
-  if (opts.engine === 'voicevox') void speakVoicevox(parts, opts, session)
-  else speakBrowser(parts, opts)
+  const starts = startsOf(text, parts)
+  if (opts.engine !== 'browser') void speakBuffered(parts, starts, opts, session)
+  else speakBrowser(parts, starts, opts)
 }
 
-function speakBrowser(parts: string[], opts: SpeakOptions) {
+function speakBrowser(parts: string[], starts: number[], opts: SpeakOptions) {
   if (!speechSupported) {
     opts.onEnd()
     return
@@ -178,7 +216,12 @@ function speakBrowser(parts: string[], opts: SpeakOptions) {
     u.lang = 'ja-JP'
     if (browserVoice) u.voice = browserVoice
     u.rate = opts.rate
-    if (i === 0 && opts.onStart) u.onstart = opts.onStart
+    u.onstart = () => {
+      if (i === 0) opts.onStart?.()
+      opts.onProgress?.(starts[i])
+    }
+    // 単語ごとの位置を知らせてくれる声なら、文の途中でも読んでいる場所を進める
+    u.onboundary = (e) => opts.onProgress?.(starts[i] + e.charIndex)
     if (i === parts.length - 1) {
       u.onend = opts.onEnd
       u.onerror = opts.onEnd
@@ -193,20 +236,23 @@ const MAX_CACHE = 60
 const audioCache = new Map<string, Promise<AudioBuffer>>()
 
 /** 同じ文はもう一度合成しない（「もう一度」ボタンや、同じ場所を押し直したとき用） */
-function synthesizeCached(text: string, speaker: number, rate: number, signal: AbortSignal): Promise<AudioBuffer> {
-  const key = `${speaker}|${rate}|${text}`
+function synthesizeCached(text: string, opts: SpeakOptions, signal: AbortSignal): Promise<AudioBuffer> {
+  const azure = opts.engine === 'azure'
+  const voice = azure ? { engine: 'azure', voice: opts.azureVoice } : { engine: 'voicevox', speaker: opts.speaker }
+  const rate = opts.rate
+  const key = `${JSON.stringify(voice)}|${rate}|${text}`
   const hit = audioCache.get(key)
   if (hit) return hit
   const p = fetch('/api/tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, speaker, speed: rate }),
+    body: JSON.stringify({ ...voice, text, speed: rate }),
     signal,
   })
     .then(async (res) => {
       if (!res.ok) {
         const data = (await res.json().catch(() => ({}))) as { error?: string }
-        throw new Error(data.error ?? 'VOICEVOX で音声を作れませんでした。')
+        throw new Error(data.error ?? (azure ? 'Azure' : 'VOICEVOX') + ' で音声を作れませんでした。')
       }
       return getAudioContext().decodeAudioData(await res.arrayBuffer())
     })
@@ -231,11 +277,12 @@ function play(buffer: AudioBuffer): Promise<void> {
   })
 }
 
-async function speakVoicevox(parts: string[], opts: SpeakOptions, mySession: number) {
+/** VOICEVOX・Azure: サーバーで合成した音声を順に鳴らす */
+async function speakBuffered(parts: string[], starts: number[], opts: SpeakOptions, mySession: number) {
   // 今読んでいる文の再生中に、次の文を先に合成しておく
   const pending: (Promise<AudioBuffer> | undefined)[] = []
   const signal = sessionAbort.signal
-  const get = (i: number) => (pending[i] ??= synthesizeCached(parts[i], opts.speaker, opts.rate, signal))
+  const get = (i: number) => (pending[i] ??= synthesizeCached(parts[i], opts, signal))
 
   for (let i = 0; i < parts.length; i++) {
     let buffer: AudioBuffer
@@ -244,20 +291,38 @@ async function speakVoicevox(parts: string[], opts: SpeakOptions, mySession: num
       if (i + 1 < parts.length) get(i + 1).catch(() => undefined)
     } catch (e) {
       if (mySession !== session) return
-      // VOICEVOX が使えないときは、残りをブラウザの声で読む
-      opts.onFallback?.(e instanceof Error ? e.message : 'VOICEVOX が使えません。')
-      speakBrowser(parts.slice(i), { ...opts, onStart: i === 0 ? opts.onStart : undefined })
+      // VOICEVOX・Azure が使えないときは、残りをブラウザの声で読む
+      opts.onFallback?.(e instanceof Error ? e.message : '音声を作れません。')
+      speakBrowser(parts.slice(i), starts.slice(i), { ...opts, onStart: i === 0 ? opts.onStart : undefined })
       return
     }
     if (mySession !== session) return
     if (i === 0) opts.onStart?.()
+    opts.onProgress?.(starts[i])
+    // この区切りの中にある切れ目は、音声の長さを文字数で割って、だいたいの時刻に進める
+    const len = parts[i].length
+    for (const mark of opts.marks ?? []) {
+      if (mark <= starts[i] || mark >= starts[i] + len) continue
+      const delay = (buffer.duration * (mark - starts[i])) / len
+      markTimers.push(window.setTimeout(() => mySession === session && opts.onProgress?.(mark), delay * 1000))
+    }
     await play(buffer)
     if (mySession !== session) return
   }
   opts.onEnd()
 }
 
-// ---------- VOICEVOX の話者一覧 ----------
+// ---------- 声の一覧 ----------
+
+export type AzureVoice = { id: string; label: string; hd: boolean }
+
+export async function fetchAzureVoices(): Promise<AzureVoice[]> {
+  const res = await fetch('/api/tts/azure/voices')
+  const data = (await res.json().catch(() => ({}))) as { voices?: AzureVoice[]; error?: string }
+  if (!res.ok || !data.voices) throw new Error(data.error ?? 'Azure の声の一覧を取れませんでした。')
+  return data.voices
+}
+
 
 export type VoicevoxStyle = { id: number; speaker: string; style: string }
 

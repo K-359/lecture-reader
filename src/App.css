@@ -158,10 +158,62 @@
   margin: -3px;
   padding: 3px;
   box-sizing: content-box;
-  background: rgba(255, 212, 0, 0.35);
   outline: 3px solid #e6a800;
   border-radius: 4px;
   pointer-events: none;
+}
+
+/* 塗りはごく薄くし、「乗算」で重ねる。白い背景がほんのり黄色くなるだけで、黒い文字は黒のまま残る */
+.highlight::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: rgba(255, 225, 0, 0.12);
+  mix-blend-mode: multiply;
+}
+
+/* 図は面積が大きく、塗ると図全体が暗く見えるので枠線だけにする。
+   そのぶん枠を太くし、外側に暗い縁を付けて、白いスライドの上でも周りの視野で分かるようにする */
+.highlight.figure {
+  outline: 6px solid #ffb800;
+  box-shadow: 0 0 0 9px rgba(0, 0, 0, 0.5);
+  border-radius: 6px;
+}
+
+.highlight.figure::before {
+  content: none;
+}
+
+/* 読み上げ中は、今読んでいる行や図の部品だけを強く光らせ、ほかの囲みは細い枠に弱める */
+.highlight.dim {
+  outline: 2px solid rgba(230, 168, 0, 0.55);
+  box-shadow: none;
+}
+
+/* 図のくわしい説明を読んでいる間も、図全体の範囲は分かるようにしておく */
+.highlight.figure.dim {
+  outline: 3px solid rgba(230, 168, 0, 0.75);
+}
+
+.highlight.dim::before {
+  content: none;
+}
+
+.highlight.focus {
+  outline: 4px solid #ffb800;
+  box-shadow: 0 0 0 7px rgba(0, 0, 0, 0.55);
+  transition:
+    left 0.15s,
+    top 0.15s,
+    width 0.15s,
+    height 0.15s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .highlight.focus {
+    transition: none;
+  }
 }
 
 .page-canvas.touch-select {
@@ -279,9 +331,14 @@
 .reader-actions {
   grid-column: 2;
   grid-row: 2 / span 2;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(2, auto);
+  align-content: start;
   gap: 8px;
+}
+
+.reader-actions .wide {
+  grid-column: 1 / -1;
 }
 
 @media (max-width: 700px) {
@@ -292,6 +349,6 @@
   .reader-actions {
     grid-column: 1;
     grid-row: auto;
-    flex-direction: row;
+    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
   }
 }

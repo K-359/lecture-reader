@@ -2,22 +2,27 @@ import Anthropic from '@anthropic-ai/sdk'
 import { serve } from '@hono/node-server'
 import { config } from 'dotenv'
 import { Hono } from 'hono'
+import { stream } from 'hono/streaming'
 import {
   buildExplainPrompt,
   buildReadPrompt,
   EXPLAIN_SCHEMA,
   EXPLAIN_SYSTEM_PROMPT,
   FIGURE_KINDS,
+  type ImageSize,
   SYSTEM_PROMPT,
   type ExplainTarget,
   type ReadUnit,
 } from './prompt.ts'
+import { AzureUnavailableError, listAzureVoices, synthesizeAzure } from './azure.ts'
+import { registerCompareRoutes } from './compareTts.ts'
 import { listStyles, synthesize, VoicevoxUnavailableError } from './voicevox.ts'
 
 // .env の値を、起動元のシェルから引き継いだ環境変数より優先する
 config({ override: true })
 
-const PORT = Number(process.env.PORT ?? 8787)
+// PORT ではなく API_PORT を読む。PORT は Vite 側の起動ツールが 5175 を入れてくることがあり、ぶつかって起動できなくなるため
+const PORT = Number(process.env.API_PORT ?? 8787)
 // 読み取りは書き起こしだけなので、速さを優先して Haiku の思考なしを既定にする
 const MODEL = process.env.READER_MODEL ?? 'claude-haiku-5-5'
 const EFFORT = (process.env.READER_EFFORT ?? 'low') as 'low' | 'medium' | 'high'
@@ -67,24 +72,54 @@ app.get('/api/tts/speakers', async (c) => {
   }
 })
 
+app.get('/api/tts/azure/voices', async (c) => {
+  try {
+    return c.json({ voices: await listAzureVoices() })
+  } catch (error) {
+    if (error instanceof AzureUnavailableError) return c.json({ error: error.message }, 503)
+    console.error('[tts] Azure の声の一覧の取得に失敗:', error)
+    return c.json({ error: 'Azure の声の一覧を取れませんでした。' }, 502)
+  }
+})
+
+/**
+ * 文章を音声にする。engine: voicevox（speaker でスタイルを指定、WAV を返す）または azure（voice で声を指定、MP3 を返す）
+ */
 app.post('/api/tts', async (c) => {
-  const body = (await c.req.json().catch(() => null)) as { text?: unknown; speaker?: unknown; speed?: unknown } | null
+  const body = (await c.req.json().catch(() => null)) as {
+    engine?: unknown
+    text?: unknown
+    speaker?: unknown
+    voice?: unknown
+    speed?: unknown
+  } | null
+  const engine = body?.engine === 'azure' ? 'azure' : 'voicevox'
   const text = typeof body?.text === 'string' ? body.text.trim() : ''
-  const speaker = typeof body?.speaker === 'number' ? body.speaker : NaN
   const speed = typeof body?.speed === 'number' ? Math.min(2, Math.max(0.5, body.speed)) : 1
-  if (!text || text.length > 1000 || !Number.isInteger(speaker)) {
+  const speaker = typeof body?.speaker === 'number' ? body.speaker : NaN
+  const voice = typeof body?.voice === 'string' ? body.voice : ''
+  const validVoice = engine === 'azure' ? /^[\w:-]{3,80}$/.test(voice) : Number.isInteger(speaker)
+  if (!text || text.length > 1000 || !validVoice) {
     return c.json({ error: 'リクエストの形式が正しくありません。' }, 400)
   }
+  const signal = c.req.raw.signal
   try {
     const startedAt = Date.now()
-    const wav = await synthesize(text, speaker, speed, c.req.raw.signal)
-    console.log(`[tts] ${Date.now() - startedAt}ms ${text.length}文字`)
+    if (engine === 'azure') {
+      const out = await synthesizeAzure(text, voice, speed, signal)
+      console.log(`[tts] azure ${Date.now() - startedAt}ms (first ${out.firstByteMs}ms) ${text.length}文字`)
+      return c.body(out.audio, 200, { 'Content-Type': 'audio/mpeg' })
+    }
+    const wav = await synthesize(text, speaker, speed, signal)
+    console.log(`[tts] voicevox ${Date.now() - startedAt}ms ${text.length}文字`)
     return c.body(wav, 200, { 'Content-Type': 'audio/wav' })
   } catch (error) {
-    if (c.req.raw.signal.aborted) return c.body(null, 204) // ブラウザ側が止めたので返す中身はない
-    if (error instanceof VoicevoxUnavailableError) return c.json({ error: error.message }, 503)
-    console.error('[tts] 音声の合成に失敗:', error)
-    return c.json({ error: 'VOICEVOX で音声を作れませんでした。' }, 502)
+    if (signal.aborted) return c.body(null, 204) // ブラウザ側が止めたので返す中身はない
+    if (error instanceof VoicevoxUnavailableError || error instanceof AzureUnavailableError) {
+      return c.json({ error: error.message }, 503)
+    }
+    console.error(`[tts] ${engine} の音声の合成に失敗:`, error)
+    return c.json({ error: engine === 'azure' ? 'Azure で音声を作れませんでした。' : 'VOICEVOX で音声を作れませんでした。' }, 502)
   }
 })
 
@@ -161,9 +196,17 @@ function imageBlock(data: string): Anthropic.ImageBlockParam {
 
 // ---------- 図の説明 ----------
 
-type ExplainRequest = { pageImage: string; detailImage: string; target: ExplainTarget }
+type ExplainRequest = {
+  pageImage: string
+  detailImage: string
+  /** 1枚目の画像（ページ全体）の大きさ。モデルにピクセル座標で範囲を答えてもらうのに使う */
+  pageWidth: number
+  pageHeight: number
+  target: ExplainTarget
+}
 
 const isUnit = (v: unknown): v is number => typeof v === 'number' && v >= 0 && v <= 1
+const isSize = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 16 && v <= 4096
 
 function isExplainTarget(t: unknown): t is ExplainTarget {
   if (typeof t !== 'object' || t === null) return false
@@ -178,82 +221,174 @@ function isExplainTarget(t: unknown): t is ExplainTarget {
 function isExplainRequest(body: unknown): body is ExplainRequest {
   if (typeof body !== 'object' || body === null) return false
   const b = body as Record<string, unknown>
-  return typeof b.pageImage === 'string' && typeof b.detailImage === 'string' && isExplainTarget(b.target)
+  return (
+    typeof b.pageImage === 'string' &&
+    typeof b.detailImage === 'string' &&
+    isSize(b.pageWidth) &&
+    isSize(b.pageHeight) &&
+    isExplainTarget(b.target)
+  )
 }
 
-type Explanation = {
-  kind: (typeof FIGURE_KINDS)[number]
-  summary: string
-  detail: string
-  bbox: { left: number; top: number; right: number; bottom: number } | null
+type Box = { left: number; top: number; right: number; bottom: number }
+type Kind = (typeof FIGURE_KINDS)[number]
+type Step = { text: string; box: Box | null }
+type Explanation = { kind: Kind; summary: string; bbox: Box | null; steps: Step[] }
+
+/** モデルが返したピクセル座標 [左, 上, 右, 下] を、ページに対する 0〜1 の割合にする。おかしければ null */
+function toBox(raw: unknown, size: ImageSize): Box | null {
+  if (!Array.isArray(raw) || raw.length !== 4 || !raw.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    return null
+  }
+  const [l, t, r, b] = raw as number[]
+  const clampX = (v: number) => Math.min(1, Math.max(0, v / size.width))
+  const clampY = (v: number) => Math.min(1, Math.max(0, v / size.height))
+  const box = { left: clampX(Math.min(l, r)), top: clampY(Math.min(t, b)), right: clampX(Math.max(l, r)), bottom: clampY(Math.max(t, b)) }
+  // 小さすぎる範囲は光らせても見えないので使わない
+  return box.right - box.left > 0.01 && box.bottom - box.top > 0.01 ? box : null
 }
 
-/** モデルの返した JSON を確かめて整える。範囲がおかしければ null にする */
-function toExplanation(raw: unknown, target: ExplainTarget): Explanation | null {
+function figureBox(raw: unknown, target: ExplainTarget, size: ImageSize): Box | null {
+  // 範囲を選んだときは、選んだ範囲をそのまま枠にする
+  if (target.type === 'rect') return { left: target.left, top: target.top, right: target.right, bottom: target.bottom }
+  return toBox(raw, size)
+}
+
+/** モデルの返した JSON を確かめて整える */
+function toExplanation(raw: unknown, target: ExplainTarget, size: ImageSize): Explanation | null {
   if (typeof raw !== 'object' || raw === null) return null
   const r = raw as Record<string, unknown>
-  if (typeof r.summary !== 'string' || typeof r.detail !== 'string') return null
+  if (typeof r.summary !== 'string') return null
   const kind = FIGURE_KINDS.find((k) => k === r.kind) ?? 'other'
-  let bbox: Explanation['bbox'] = null
-  if (target.type === 'rect') {
-    // 範囲を選んだときは、選んだ範囲をそのまま枠にする
-    bbox = { left: target.left, top: target.top, right: target.right, bottom: target.bottom }
-  } else if (Array.isArray(r.bbox) && r.bbox.length === 4 && r.bbox.every((v) => typeof v === 'number')) {
-    const [l, t, rt, b] = (r.bbox as number[]).map((v) => Math.min(1, Math.max(0, v)))
-    if (rt - l > 0.02 && b - t > 0.02) bbox = { left: l, top: t, right: rt, bottom: b }
-  }
-  return { kind, summary: r.summary.trim(), detail: r.detail.trim(), bbox }
+  const steps = Array.isArray(r.steps)
+    ? r.steps.flatMap((s: unknown): Step[] => {
+        const o = s as Record<string, unknown> | null
+        const text = typeof o?.text === 'string' ? o.text.trim() : ''
+        return text ? [{ text, box: toBox(o?.box, size) }] : []
+      })
+    : []
+  return { kind, summary: r.summary.trim(), bbox: figureBox(r.box, target, size), steps }
 }
 
+/**
+ * 書きかけの JSON から、kind・summary・box がそろったらそれだけ取り出す。
+ * スキーマでこの3つを steps より先に書かせているので、くわしい説明を待たずに読み始められる
+ */
+function parseEarly(partial: string): { kind: unknown; summary: string; box: unknown } | null {
+  const kind = /"kind"\s*:\s*"(\w+)"/.exec(partial)
+  const summary = /"summary"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(partial)
+  const box = /"box"\s*:\s*(\[[^\]]*\])/.exec(partial)
+  if (!kind || !summary || !box) return null
+  try {
+    return { kind: kind[1], summary: JSON.parse(summary[1]) as string, box: JSON.parse(box[1]) }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 図を説明する。返事は1行1つの JSON（NDJSON）で、少しずつ送る。
+ * - {"type":"summary", kind, summary, bbox}: ひとことと図の範囲がそろった時点で、先に送る
+ * - {"type":"done", kind, summary, bbox, steps}: 全部そろったら送る
+ * - {"type":"error", error}: 途中で失敗したとき
+ */
 app.post('/api/explain', async (c) => {
   const body: unknown = await c.req.json().catch(() => null)
   if (!isExplainRequest(body)) {
     return c.json({ error: 'リクエストの形式が正しくありません。' }, 400)
   }
-
+  const size = { width: body.pageWidth, height: body.pageHeight }
   const startedAt = Date.now()
-  try {
-    const response = await client.messages.create({
-      model: MODEL,
-      max_tokens: 4000,
-      thinking: THINKING_ON ? { type: 'adaptive' } : { type: 'disabled' },
-      output_config: { effort: EFFORT, format: { type: 'json_schema', schema: EXPLAIN_SCHEMA } },
-      system: EXPLAIN_SYSTEM_PROMPT,
-      messages: [
-        {
-          role: 'user',
-          content: [
-            imageBlock(body.pageImage),
-            imageBlock(body.detailImage),
-            { type: 'text', text: buildExplainPrompt(body.target) },
-          ],
-        },
-      ],
-    })
 
-    if (response.stop_reason === 'refusal') {
-      return c.json({ error: 'この部分は説明できませんでした。' }, 422)
-    }
-    const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
-    let parsed: unknown = null
-    try {
-      parsed = JSON.parse(json)
-    } catch {
-      // max_tokens で途切れたときなど
-    }
-    const explanation = toExplanation(parsed, body.target)
-    console.log(
-      `[explain] ${Date.now() - startedAt}ms ${body.target.type} model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
-    )
-    if (!explanation) {
-      console.error('[explain] 返事の形が正しくありません:', json.slice(0, 200))
-      return c.json({ error: '図の説明を作れませんでした。' }, 502)
-    }
-    return c.json(explanation)
+  const ms = client.messages.stream({
+    model: MODEL,
+    max_tokens: 4000,
+    thinking: THINKING_ON ? { type: 'adaptive' } : { type: 'disabled' },
+    output_config: { effort: EFFORT, format: { type: 'json_schema', schema: EXPLAIN_SCHEMA } },
+    system: EXPLAIN_SYSTEM_PROMPT,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          imageBlock(body.pageImage),
+          imageBlock(body.detailImage),
+          { type: 'text', text: buildExplainPrompt(body.target, size) },
+        ],
+      },
+    ],
+  })
+
+  // 送る準備ができる前に届いた行は、ためておく
+  const queued: string[] = []
+  let write: ((line: string) => Promise<void>) | null = null
+  const emit = (obj: object) => {
+    const line = `${JSON.stringify(obj)}\n`
+    if (write) void write(line)
+    else queued.push(line)
+  }
+
+  let sentSummary = false
+  let summaryMs = 0
+  ms.on('text', (_delta, snapshot) => {
+    if (sentSummary) return
+    const early = parseEarly(snapshot)
+    if (!early) return
+    sentSummary = true
+    summaryMs = Date.now() - startedAt
+    const kind = FIGURE_KINDS.find((k) => k === early.kind) ?? 'other'
+    emit({ type: 'summary', kind, summary: early.summary.trim(), bbox: figureBox(early.box, body.target, size) })
+  })
+
+  // 最初の文字が届くまでに失敗したら（APIキーの間違いや混雑など）、ふつうのエラーとして返す
+  try {
+    await new Promise<void>((resolve, reject) => {
+      ms.on('text', () => resolve())
+      ms.on('end', () => resolve())
+      ms.on('error', reject)
+    })
   } catch (error) {
     return c.json(...apiErrorResponse('explain', error))
   }
+
+  c.header('Content-Type', 'application/x-ndjson; charset=utf-8')
+  c.header('Cache-Control', 'no-store')
+  return stream(c, async (out) => {
+    // ブラウザが読み取りをやめたら（別の場所を押したなど）、モデルへの依頼も止める
+    out.onAbort(() => ms.abort())
+    write = (line) => out.write(line).then(() => undefined)
+    for (const line of queued.splice(0)) await out.write(line)
+    try {
+      const response = await ms.finalMessage()
+      if (response.stop_reason === 'refusal') {
+        emit({ type: 'error', error: 'この部分は説明できませんでした。' })
+        return
+      }
+      const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
+      let parsed: unknown = null
+      try {
+        parsed = JSON.parse(json)
+      } catch {
+        // max_tokens で途切れたときなど
+      }
+      const explanation = toExplanation(parsed, body.target, size)
+      console.log(
+        `[explain] summary ${summaryMs}ms / done ${Date.now() - startedAt}ms ${body.target.type} model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
+      )
+      if (!explanation) {
+        console.error('[explain] 返事の形が正しくありません:', json.slice(0, 200))
+        emit({ type: 'error', error: '図の説明を作れませんでした。' })
+        return
+      }
+      emit({ type: 'done', ...explanation })
+    } catch (error) {
+      if (ms.aborted) return
+      emit({ type: 'error', error: apiErrorResponse('explain', error)[0].error })
+    }
+  })
 })
+
+// 声の聞き比べ用（/compare.html）
+registerCompareRoutes(app)
 
 serve({ fetch: app.fetch, port: PORT }, (info) => {
   console.log(`API server: http://localhost:${info.port} (model: ${MODEL}, effort: ${EFFORT}, thinking: ${THINKING_ON ? 'on' : 'off'})`)

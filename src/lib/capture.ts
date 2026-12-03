@@ -14,6 +14,9 @@ export type CapturedImages = {
   pageImage: string
   /** クリック位置の周りの拡大（JPEG の base64） */
   detailImage: string
+  /** ページ全体の画像の大きさ（ピクセル）。モデルにピクセル座標で範囲を答えてもらうのに使う */
+  pageWidth: number
+  pageHeight: number
 }
 
 // 同じページを何度もクリックしたときに描き直さないよう、最後に描いたページだけ覚えておく
@@ -94,7 +97,12 @@ export async function captureAround(page: PDFPageProxy, x: number, y: number): P
   const detail = copyRegion(src, dx, dy, dw, dh)
   drawMarker(detail.ctx, (px - dx) * detail.scale, (py - dy) * detail.scale, W * 0.035 * detail.scale)
 
-  return { pageImage: toJpegBase64(whole.canvas), detailImage: toJpegBase64(detail.canvas) }
+  return {
+    pageImage: toJpegBase64(whole.canvas),
+    detailImage: toJpegBase64(detail.canvas),
+    pageWidth: whole.canvas.width,
+    pageHeight: whole.canvas.height,
+  }
 }
 
 /** 選んだ範囲の周りに足す余白（ページの幅に対する割合）。範囲の端にかかった文字も読めるように */
@@ -132,5 +140,10 @@ export async function captureRegion(page: PDFPageProxy, box: Box): Promise<Captu
     line * detail.scale,
   )
 
-  return { pageImage: toJpegBase64(whole.canvas), detailImage: toJpegBase64(detail.canvas) }
+  return {
+    pageImage: toJpegBase64(whole.canvas),
+    detailImage: toJpegBase64(detail.canvas),
+    pageWidth: whole.canvas.width,
+    pageHeight: whole.canvas.height,
+  }
 }

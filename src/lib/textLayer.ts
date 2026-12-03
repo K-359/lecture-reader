@@ -19,6 +19,13 @@ export type TextHit = {
   text: string
   /** 読んでいる行の範囲。ページに対する 0〜1 の割合 */
   boxes: Box[]
+  /** 行ごとの文字（boxes と同じ並び）。読んでいる行を光らせるのに使う */
+  lines: string[]
+  /**
+   * 文字化けしている。場所は正しいが文字は読めないので、読み上げずに AI で書き起こす。
+   * フォントに文字の対応表がない、または対応表が壊れている PDF で起こる
+   */
+  garbled?: boolean
 }
 
 const CJK = /[　-ヿ㐀-鿿豈-﫿＀-￯]/
@@ -119,15 +126,6 @@ function getLines(page: PDFPageProxy) {
   return p
 }
 
-/** 文字の行の範囲（ページに対する 0〜1 の割合）と文字の大きさ。図のラベルを図の範囲に含めるのに使う */
-export async function textLineBoxes(page: PDFPageProxy): Promise<{ box: Box; size: number }[]> {
-  const { lines, width, height } = await getLines(page)
-  return lines.map((l) => ({
-    box: { left: l.box.left / width, right: l.box.right / width, top: l.box.top / height, bottom: l.box.bottom / height },
-    size: l.size / height,
-  }))
-}
-
 /**
  * ページに文字データがあるか。ある（スキャンではない）のにクリック位置に文字がなければ、
  * そこは図の上だと考えられる
@@ -157,10 +155,31 @@ function similarSize(a: Line, b: Line): boolean {
   return r > 0.8 && r < 1.25
 }
 
-/** 文字化け（フォントに文字の対応表がない PDF）なら使わない */
+/** 日本語の講義資料にふつう出てくる文字（英数字・記号・かな・漢字・全角文字など） */
+const COMMON_CHAR =
+  /[\x20-\x7e\u00a0-\u00ff\u2000-\u206f\u2100-\u214f\u2190-\u22ff\u2460-\u24ff\u2500-\u25ff\u2605\u2606\u2610-\u2612\u2713\u2714\u2716\u3000-\u30ff\u4e00-\u9fff\uff00-\uffef]/u
+const GREEK = /[\u0391-\u03a9\u03b1-\u03c9]/u
+/** 小文字の英字だけの短い切れはし。文字が抜け落ちた跡のことが多い */
+const FRAGMENT = /^[a-z][a-z ]{0,3}$/
+
+/**
+ * 文字化けしているか。対応表が壊れた PDF では「⚄ᡞ኱Ꮫ」「φϫιη」のように、
+ * 講義資料にまず出てこない文字（エチオピア文字・康熙部首以外の拡張漢字・コプト文字など）が混ざる。
+ * そういう文字が1つでもあれば化けているとみなす。ギリシャ文字は数式にも出てくるので、多いときだけ
+ */
 function looksGarbled(text: string): boolean {
-  const bad = text.match(/[�-]/g)?.length ?? 0
-  return text.length === 0 || bad / text.length > 0.1
+  const chars = [...text.replace(/\s/g, '')]
+  if (chars.length === 0) return true
+  if (text.includes('\ufffd')) return true
+  // 対応表にない文字が空白として取り出され、「count」が「nt」のように一部だけ残ることがある
+  if (FRAGMENT.test(text)) return true
+  let greek = 0
+  for (const c of chars) {
+    if (COMMON_CHAR.test(c)) continue
+    if (!GREEK.test(c)) return true
+    greek++
+  }
+  return greek / chars.length >= 0.15
 }
 
 /** 「まとまり」: 行間が詰まっていて、同じくらいの文字の大きさで、次の箇条書きが始まるまでの行 */
@@ -206,9 +225,40 @@ function joinLines(lines: Line[]): string {
   }, '')
 }
 
+function toHit(picked: Line[], width: number, height: number): TextHit | null {
+  const text = joinLines(picked).replace(SYMBOL_BULLET, '').trim()
+  if (text === '') return null
+  return {
+    text,
+    garbled: looksGarbled(text),
+    lines: picked.map((l, i) => (i === 0 ? l.text.replace(SYMBOL_BULLET, '') : l.text)),
+    boxes: picked.map((l) => ({
+      left: l.box.left / width,
+      right: l.box.right / width,
+      top: l.box.top / height,
+      bottom: l.box.bottom / height,
+    })),
+  }
+}
+
+/** ページの文字を「まとまり」ごとに分けた一覧（並びはまだ読む順ではない）。↓キーで順に読むのに使う */
+export async function textBlocks(page: PDFPageProxy): Promise<TextHit[]> {
+  const { lines, width, height } = await getLines(page)
+  const used = new Set<number>()
+  const blocks: TextHit[] = []
+  lines.forEach((_, i) => {
+    if (used.has(i)) return
+    const picked = expandBlock(lines, i).filter((l) => !used.has(lines.indexOf(l)))
+    picked.forEach((l) => used.add(lines.indexOf(l)))
+    const hit = toHit(picked, width, height)
+    if (hit) blocks.push(hit)
+  })
+  return blocks
+}
+
 /**
  * クリック位置 (x, y)（ページに対する 0〜1 の割合）の文字を取り出す。
- * 近くに文字がないとき、文字データがないとき、文字化けしているときは null。
+ * 近くに文字がないとき、文字データがないときは null。文字化けしているときは garbled を付けて返す。
  */
 export async function findTextAt(page: PDFPageProxy, x: number, y: number, unit: ReadUnit): Promise<TextHit | null> {
   const { lines, width, height } = await getLines(page)
@@ -228,16 +278,5 @@ export async function findTextAt(page: PDFPageProxy, x: number, y: number, unit:
   if (best < 0 || bestDist > lines[best].size * 0.8) return null
 
   const picked = unit === 'line' ? [lines[best]] : expandBlock(lines, best)
-  const text = joinLines(picked).replace(SYMBOL_BULLET, '').trim()
-  if (looksGarbled(text)) return null
-
-  return {
-    text,
-    boxes: picked.map((l) => ({
-      left: l.box.left / width,
-      right: l.box.right / width,
-      top: l.box.top / height,
-      bottom: l.box.bottom / height,
-    })),
-  }
+  return toHit(picked, width, height)
 }
