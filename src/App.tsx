@@ -57,6 +57,42 @@ function boxFrom(rect: DOMRect, x0: number, y0: number, x1: number, y1: number):
   }
 }
 
+/**
+ * 読んでいる場所へ寄る「カメラ」。ページの枠の大きさは変えず、中身だけを少し拡大して動かす。
+ * 酔わないよう、拡大は控えめにし、近くの行へ移るだけなら動かさない
+ */
+type Camera = { scale: number; x: number; y: number }
+const CAMERA_HOME: Camera = { scale: 1, x: 0, y: 0 }
+/** 拡大の上限（1.3 倍） */
+const CAMERA_MAX = 1.3
+/** 読んでいる範囲が、枠のこの割合を占めるくらいまで寄る */
+const CAMERA_FILL = 0.85
+/** 範囲が枠の縁からこれより内側に見えていれば、カメラは動かさない */
+const CAMERA_MARGIN = 0.06
+/** 読み終わってから引きに戻るまで（続けて ↓ を押したときに行ったり来たりしないよう少し待つ） */
+const CAMERA_RETURN_MS = 1500
+
+/** 範囲 b がよく見える位置。x, y はページの大きさに対する移動量で、ページの外が見えないように抑える */
+function cameraFor(b: Box): Camera {
+  const fit = Math.min(CAMERA_FILL / (b.right - b.left), CAMERA_FILL / (b.bottom - b.top))
+  const scale = Math.min(CAMERA_MAX, Math.max(1, fit))
+  const clamp = (v: number) => Math.min(0, Math.max(1 - scale, v))
+  return { scale, x: clamp(0.5 - (scale * (b.left + b.right)) / 2), y: clamp(0.5 - (scale * (b.top + b.bottom)) / 2) }
+}
+
+/** 今のカメラで、範囲 b が枠の縁から少し内側に見えているか */
+function cameraShows(cam: Camera, b: Box): boolean {
+  const at = (offset: number, v: number) => offset + cam.scale * v
+  return (
+    at(cam.x, b.left) >= CAMERA_MARGIN &&
+    at(cam.x, b.right) <= 1 - CAMERA_MARGIN &&
+    at(cam.y, b.top) >= CAMERA_MARGIN &&
+    at(cam.y, b.bottom) <= 1 - CAMERA_MARGIN
+  )
+}
+
+const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
 /** 100% = ページ全体が画面に収まる大きさ */
 const ZOOM_STEPS = [0.6, 0.75, 0.9, 1, 1.25, 1.5, 2, 2.5, 3]
 const RATE_MIN = 0.6
@@ -102,6 +138,13 @@ export default function App() {
   const [viewerSize, setViewerSize] = useState({ width: 0, height: 0 })
   /** 上の操作バーと下の読み取り欄を隠して、PDF を広く見せる */
   const [chromeHidden, setChromeHidden] = useState(false)
+  /** 読んでいる場所へ少し拡大して寄る。動きが苦手な設定（視差効果を減らす）の人は、既定で切る */
+  const [autoZoom, setAutoZoom] = useState(() => {
+    const saved = localStorage.getItem('autoZoom')
+    return saved === null ? !prefersReducedMotion() : saved === 'on'
+  })
+  const [camera, setCamera] = useState<Camera>(CAMERA_HOME)
+  const cameraRef = useRef<Camera>(CAMERA_HOME)
 
   const viewerRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -215,15 +258,18 @@ export default function App() {
   const cssHeight = Math.floor(cssWidth * aspect)
   const pageFits = cssWidth <= viewerSize.width + 1 && cssHeight <= viewerSize.height + 1
   const viewerWidth = viewerSize.width
+  /** カメラで寄るときは、拡大してもぼやけないよう、そのぶん細かく描いておく */
+  const cameraOn = autoZoom && pageFits
+  const renderScale = cameraOn ? CAMERA_MAX : 1
   useEffect(() => {
     const canvas = canvasRef.current
     if (!page || !canvas || viewerWidth === 0) return
-    const task = renderPage(page, canvas, cssWidth * (window.devicePixelRatio || 1))
+    const task = renderPage(page, canvas, cssWidth * (window.devicePixelRatio || 1) * renderScale)
     task.promise.catch((e: unknown) => {
       if (!isCancelled(e)) setStatus({ kind: 'error', message: 'ページを表示できませんでした。' })
     })
     return () => task.cancel()
-  }, [page, cssWidth, viewerWidth])
+  }, [page, cssWidth, viewerWidth, renderScale])
 
   const stop = useCallback(() => {
     abortRef.current?.abort()
@@ -560,6 +606,31 @@ export default function App() {
     stepRef.current = step
   })
 
+  // 読んでいる場所へカメラを寄せる。読み終わったら少し待って引きに戻す
+  useEffect(() => {
+    const move = (next: Camera) => {
+      cameraRef.current = next
+      setCamera(next)
+    }
+    if (!cameraOn) {
+      move(CAMERA_HOME)
+      return
+    }
+    if (!focus) {
+      const timer = window.setTimeout(() => move(CAMERA_HOME), CAMERA_RETURN_MS)
+      return () => window.clearTimeout(timer)
+    }
+    const next = cameraFor(focus)
+    const current = cameraRef.current
+    // 次の行が今の画面の中に見えていて、寄り具合もほぼ同じなら動かさない（細かく動くと酔うため）
+    if (cameraShows(current, focus) && Math.abs(current.scale - next.scale) < 0.12) return
+    move(next)
+  }, [focus, cameraOn])
+
+  useEffect(() => {
+    localStorage.setItem('autoZoom', autoZoom ? 'on' : 'off')
+  }, [autoZoom])
+
   // 読んでいる場所が画面の外にあれば、見える所までスクロールする（拡大しているとき）
   useEffect(() => {
     const viewer = viewerRef.current
@@ -684,6 +755,14 @@ export default function App() {
                 >
                   ＋
                 </button>
+                <button
+                  type="button"
+                  className={`btn toggle ${autoZoom ? 'on' : ''}`}
+                  aria-pressed={autoZoom}
+                  onClick={() => setAutoZoom((z) => !z)}
+                >
+                  読む所に寄る
+                </button>
               </div>
             </>
           )}
@@ -773,61 +852,66 @@ export default function App() {
       <main ref={viewerRef} className={`viewer ${dragging ? 'dragging' : ''}`}>
         {doc ? (
           <div className="page" style={{ width: cssWidth, height: cssHeight }}>
-            <canvas
-              ref={canvasRef}
-              className={`page-canvas ${pageFits ? 'touch-select' : ''}`}
-              style={{ width: cssWidth, height: cssHeight }}
-              onClick={onPageClick}
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerCancel={onPointerCancel}
-              aria-label={`${fileName} の ${pageNumber} ページ目。読みたい場所をクリックしてください`}
-            />
-            {highlights.map((b, i) => (
-              <div
-                key={i}
-                className={`highlight ${result?.source === 'figure' ? 'figure' : ''} ${focus ? 'dim' : ''}`}
-                style={{
-                  left: `${b.left * 100}%`,
-                  top: `${b.top * 100}%`,
-                  width: `${(b.right - b.left) * 100}%`,
-                  height: `${(b.bottom - b.top) * 100}%`,
-                }}
-                aria-hidden="true"
+            <div
+              className="page-zoom"
+              style={{ transform: `translate(${camera.x * 100}%, ${camera.y * 100}%) scale(${camera.scale})` }}
+            >
+              <canvas
+                ref={canvasRef}
+                className={`page-canvas ${pageFits ? 'touch-select' : ''}`}
+                style={{ width: cssWidth, height: cssHeight }}
+                onClick={onPageClick}
+                onPointerDown={onPointerDown}
+                onPointerMove={onPointerMove}
+                onPointerUp={onPointerUp}
+                onPointerCancel={onPointerCancel}
+                aria-label={`${fileName} の ${pageNumber} ページ目。読みたい場所をクリックしてください`}
               />
-            ))}
-            {focus && (
-              <div
-                className="highlight focus"
-                style={{
-                  left: `${focus.left * 100}%`,
-                  top: `${focus.top * 100}%`,
-                  width: `${(focus.right - focus.left) * 100}%`,
-                  height: `${(focus.bottom - focus.top) * 100}%`,
-                }}
-                aria-hidden="true"
-              />
-            )}
-            {selection && (
-              <div
-                className={`selection ${status.kind === 'reading' ? 'pulse' : ''}`}
-                style={{
-                  left: `${selection.left * 100}%`,
-                  top: `${selection.top * 100}%`,
-                  width: `${(selection.right - selection.left) * 100}%`,
-                  height: `${(selection.bottom - selection.top) * 100}%`,
-                }}
-                aria-hidden="true"
-              />
-            )}
-            {marker && highlights.length === 0 && !selection && (
-              <div
-                className={`marker ${status.kind === 'reading' ? 'pulse' : ''}`}
-                style={{ left: `${marker.x * 100}%`, top: `${marker.y * 100}%` }}
-                aria-hidden="true"
-              />
-            )}
+              {highlights.map((b, i) => (
+                <div
+                  key={i}
+                  className={`highlight ${result?.source === 'figure' ? 'figure' : ''} ${focus ? 'dim' : ''}`}
+                  style={{
+                    left: `${b.left * 100}%`,
+                    top: `${b.top * 100}%`,
+                    width: `${(b.right - b.left) * 100}%`,
+                    height: `${(b.bottom - b.top) * 100}%`,
+                  }}
+                  aria-hidden="true"
+                />
+              ))}
+              {focus && (
+                <div
+                  className="highlight focus"
+                  style={{
+                    left: `${focus.left * 100}%`,
+                    top: `${focus.top * 100}%`,
+                    width: `${(focus.right - focus.left) * 100}%`,
+                    height: `${(focus.bottom - focus.top) * 100}%`,
+                  }}
+                  aria-hidden="true"
+                />
+              )}
+              {selection && (
+                <div
+                  className={`selection ${status.kind === 'reading' ? 'pulse' : ''}`}
+                  style={{
+                    left: `${selection.left * 100}%`,
+                    top: `${selection.top * 100}%`,
+                    width: `${(selection.right - selection.left) * 100}%`,
+                    height: `${(selection.bottom - selection.top) * 100}%`,
+                  }}
+                  aria-hidden="true"
+                />
+              )}
+              {marker && highlights.length === 0 && !selection && (
+                <div
+                  className={`marker ${status.kind === 'reading' ? 'pulse' : ''}`}
+                  style={{ left: `${marker.x * 100}%`, top: `${marker.y * 100}%` }}
+                  aria-hidden="true"
+                />
+              )}
+            </div>
           </div>
         ) : (
           <div className="empty">

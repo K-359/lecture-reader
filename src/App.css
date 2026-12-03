@@ -151,6 +151,26 @@
   box-shadow: 0 0 0 2px var(--surface-2);
 }
 
+/* 読んでいる場所へ寄るカメラ。ページの枠（.page）の大きさは変えず、中身だけを拡大・移動する。
+   枠の外へはみ出した部分は見せない（clip はスクロールもさせないので、自動スクロールで中身がずれない） */
+.page {
+  overflow: clip;
+}
+
+.page-zoom {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+  /* 動き始めと止まる前をゆっくりにして、なめらかに動かす */
+  transition: transform 0.9s cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+.page-zoom .page-canvas {
+  /* 拡大しても文字がくっきり見えるよう、描画は細かめにしてある（App.tsx の renderScale） */
+  width: 100%;
+  height: 100%;
+}
+
 .page-canvas {
   display: block;
   cursor: crosshair;
@@ -220,15 +240,15 @@
 .highlight.focus {
   outline: 4px solid #ffb800;
   box-shadow: 0 0 0 7px rgba(0, 0, 0, 0.55);
-  transition:
-    left 0.15s,
-    top 0.15s,
-    width 0.15s,
-    height 0.15s;
+  /* 次の行へは、瞬間移動ではなく、ゆっくり動き出してゆっくり止まる */
+  transition-property: left, top, width, height;
+  transition-duration: 0.5s;
+  transition-timing-function: cubic-bezier(0.65, 0, 0.35, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .highlight.focus {
+  .highlight.focus,
+  .page-zoom {
     transition: none;
   }
 }
