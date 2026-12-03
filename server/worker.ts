@@ -4,23 +4,39 @@
  * 画面（dist/ の HTML・JS など）は Cloudflare が静的ファイルとしてそのまま配り、/api/ だけがここに来る（wrangler.jsonc）。
  * VOICEVOX は手元の PC でしか動かないので、公開版では使えない（呼ばれても「つながりません」を返す）。
  *
- * 利用者を絞るのは Cloudflare Access（ダッシュボードで設定する）。Access を通っていないリクエストは、
- * API キーを使う処理に進ませずに断る。Access の設定を忘れても、API の料金を他人に使われないようにするため。
+ * 利用者を絞るのは Cloudflare Access（ダッシュボードで設定する）。Access を通ったリクエストには、
+ * ログインした証明（Cf-Access-Jwt-Assertion ヘッダーの JWT）が付いてくる。ここでその署名・発行元・宛先を確かめ、
+ * 確かめられないリクエストは API キーを使う処理に進ませずに断る。Access の設定を忘れても、API の料金を他人に使われないようにするため。
  */
 import { Hono } from 'hono'
+import { createRemoteJWKSet, jwtVerify } from 'jose'
 import { app } from './app.ts'
 
-/** Cloudflare Access を通ったリクエストだけ、実行時の情報に access が入る */
-type AccessContext = { access?: { aud: string } }
-
 const worker = new Hono()
+
+/** Access の公開鍵の一覧。一度取ったら同じ Worker の中で使い回す（jose が期限を見て取り直す） */
+let jwks: ReturnType<typeof createRemoteJWKSet> | null = null
 
 worker.use('/api/*', async (c, next) => {
   const host = new URL(c.req.url).hostname
   // 手元の wrangler dev では Access を通らないので確かめない
-  const local = host === 'localhost' || host === '127.0.0.1'
-  if (!local && !(c.executionCtx as unknown as AccessContext).access) {
-    return c.json({ error: 'ログインしていません。ページを開き直してください。' }, 403)
+  if (host === 'localhost' || host === '127.0.0.1') return next()
+
+  // wrangler.jsonc の vars。チームのドメイン（https://<チーム名>.cloudflareaccess.com）と、Access アプリの AUD タグ
+  const team = process.env.ACCESS_TEAM_DOMAIN
+  const aud = process.env.ACCESS_AUD
+  if (!team || !aud) {
+    console.error('[access] ACCESS_TEAM_DOMAIN と ACCESS_AUD が設定されていません')
+    return c.json({ error: 'ログインの設定ができていません。' }, 503)
+  }
+  const token = c.req.header('Cf-Access-Jwt-Assertion')
+  if (!token) return c.json({ error: 'ログインしていません。ページを開き直してください。' }, 403)
+  try {
+    jwks ??= createRemoteJWKSet(new URL(`${team}/cdn-cgi/access/certs`))
+    await jwtVerify(token, jwks, { issuer: team, audience: aud })
+  } catch (e) {
+    console.warn('[access] ログインの証明を確かめられませんでした:', e instanceof Error ? e.message : e)
+    return c.json({ error: 'ログインの期限が切れました。ページを開き直してください。' }, 403)
   }
   await next()
 })

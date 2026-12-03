@@ -141,13 +141,18 @@ Access の設定が済むまでは公開しても API のキーは使われま�
 
 5. ダッシュボードで Access を付ける: Workers & Pages → lecture-reader → Access → Protect this Worker behind Access → All traffic。
    入れる人をメールアドレスで絞るときは、Zero Trust → Access → Applications でこのアプリのポリシーを編集する
-6. iPad の Safari で公開したアドレスを開き、ログインして「ホーム画面に追加」する
+   （「メールドメイン」は、そのドメインのアドレスを持つ人が誰でも入れてしまうので使わない）
+6. Access タブの「アプリケーションの値」にある AUD タグと、JWKS の URL のホスト（`https://<チーム名>.cloudflareaccess.com`）を
+   `wrangler.jsonc` の `vars`（`ACCESS_AUD`・`ACCESS_TEAM_DOMAIN`）に書き、もう一度 `npm run deploy` する。
+   Worker はこの値でログインの証明（JWT）を確かめ、確かめられないリクエストを断る
+7. iPad の Safari で公開したアドレスを開き、ログインして「ホーム画面に追加」する
 
 あとで直したときは `npm run deploy` だけで公開し直せます。キーを変えたときは `npm run deploy:secrets` を実行します。
 
 - Cloudflare と同じ動きを手元で試すには `npm run dev:worker`（`http://localhost:8788`。手元では Access を確かめない）
-- 無料プランは 1 回のリクエストで使える計算時間が短い（通信を待つ時間は数えない）。
-  ダッシュボードのログで「CPU の上限を超えた」エラーが出るようなら、有料プラン（Workers Paid）にする
+- 無料プランは 1 回のリクエストで使える計算時間が 10 ミリ秒まで（通信を待つ時間は数えない）。
+  測ると、声は 5〜20 ミリ秒、図の説明は約 100 ミリ秒使っていた。今は動いているが、
+  「CPU の上限を超えた」エラー（1102）が出るようなら有料プラン（Workers Paid）にする
 
 ## 構成
 

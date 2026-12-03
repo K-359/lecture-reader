@@ -12,6 +12,12 @@
     // /api/ だけは Worker（server/worker.ts）で受ける
     "run_worker_first": ["/api/*"]
   },
+  // Cloudflare Access のログインの証明を確かめるための値（秘密ではない）。
+  // ダッシュボードの Workers & Pages → lecture-reader → Access →「アプリケーションの値」で見られる
+  "vars": {
+    "ACCESS_TEAM_DOMAIN": "https://proud-frog-356f.cloudflareaccess.com",
+    "ACCESS_AUD": "52d07b3470fd4a3a556f05d80cfe659f4a8eb2bdb0673323db1bc1f0d4d36751"
+  },
   // ダッシュボードでログを見られるようにする
   "observability": { "enabled": true }
 }
