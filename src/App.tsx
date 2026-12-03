@@ -24,6 +24,7 @@ import {
   type VoiceEngine,
   type VoicevoxStyle,
 } from './lib/speech'
+import { looksLikeCode } from './lib/codeSpeech'
 import { toSpeakable } from './lib/speechText'
 import { indexNear, indexOfHit, readingItems, type ReadingItem } from './lib/readingOrder'
 import { findTextAt, pageHasText, prefetchText, type Box, type TextHit } from './lib/textLayer'
@@ -66,6 +67,14 @@ function boxFrom(rect: DOMRect, x0: number, y0: number, x1: number, y1: number):
     top: Math.min(ny(y0), ny(y1)),
     bottom: Math.max(ny(y0), ny(y1)),
   }
+}
+
+/** 画面下に出す文字。日本語の文はつなげて読みやすくし、コードの行は PDF と同じく1行ずつ改行する */
+function displayText(lines: string[]): string {
+  return lines.reduce((acc, line, i) => {
+    const breakHere = i > 0 && (looksLikeCode(line) || looksLikeCode(lines[i - 1]))
+    return acc + (breakHere ? '\n' : '') + line
+  }, '')
 }
 
 /** 2つの範囲の重なり具合（0〜1） */
@@ -482,7 +491,7 @@ export default function App() {
     setFigure(null)
     setMarker(null)
     setSelection(null)
-    setText(hit.text)
+    setText(displayText(hit.lines))
     setHighlights(hit.boxes)
     setResult({ source: 'pdf', ms: performance.now() - startedAt })
     const segments: Segment[] = hit.lines.map((line, i) => ({ text: line, box: hit.boxes[i] ?? null }))

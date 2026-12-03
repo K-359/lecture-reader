@@ -2,7 +2,9 @@
  * 音声合成が読み飛ばしたり変に読んだりしやすい記号を、読み方に置き換える。
  * 画面には元の文字をそのまま出し、読み上げるときだけこれを通す。
  * （VLM の結果はすでに読み方に直っているので、通しても変わらない）
+ * プログラムのコードの行は、記号を省略せずに名前で読む（codeSpeech.ts）。
  */
+import { codeLineToSpeech, looksLikeCode } from './codeSpeech'
 
 const SUBSCRIPT = '₀₁₂₃₄₅₆₇₈₉'
 const SUPERSCRIPT: Record<string, string> = { '²': 'の2乗', '³': 'の3乗', 'ⁿ': 'のエヌ乗' }
@@ -28,6 +30,15 @@ const SYMBOLS: [RegExp, string][] = [
 ]
 
 export function toSpeakable(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => (looksLikeCode(line) ? codeLineToSpeech(line, proseToSpeakable) : proseToSpeakable(line)))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function proseToSpeakable(text: string): string {
   let out = text.replace(/[₀-₉]/g, (c) => String(SUBSCRIPT.indexOf(c)))
   out = out.replace(/[²³ⁿ]/g, (c) => SUPERSCRIPT[c])
   for (const [re, word] of SYMBOLS) out = out.replace(re, word)
