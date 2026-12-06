@@ -133,10 +133,9 @@ function cameraShows(cam: Camera, b: Box): boolean {
 const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
 /** 100% = ページ全体が画面に収まる大きさ */
-/** 100% はページ全体が画面にちょうど収まる大きさ。それより小さくしても使い道がないので、縮めるのは 100% まで */
-const ZOOM_STEPS = [1, 1.25, 1.5, 2, 2.5, 3]
-const ZOOM_MIN = ZOOM_STEPS[0]
-const ZOOM_MAX = ZOOM_STEPS[ZOOM_STEPS.length - 1]
+/** 拡大率（ピンチで変える）。1 はページ全体が画面にちょうど収まる大きさ。それより小さくしても使い道がないので、縮めるのは 1 まで */
+const ZOOM_MIN = 1
+const ZOOM_MAX = 3
 const clampZoom = (z: number) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z))
 /** ピンチで 100% の近くまで戻したら、ちょうど 100%（画面に収まる大きさ）にそろえる */
 const ZOOM_SNAP = 0.08
@@ -1029,55 +1028,27 @@ export default function App() {
           </button>
 
           {doc && (
-            <>
-              <div className="group" role="group" aria-label="ページ">
-                <button type="button" className="btn" onClick={() => goTo(pageNumber - 1)} disabled={pageNumber <= 1}>
-                  ◀ 前
-                </button>
-                <span className="page-count" aria-live="polite">
-                  {pageNumber} / {numPages}
-                </span>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => goTo(pageNumber + 1)}
-                  disabled={pageNumber >= numPages}
-                >
-                  次 ▶
-                </button>
-              </div>
-
-              <div className="group" role="group" aria-label="表示の大きさ">
-                <button
-                  type="button"
-                  className="btn"
-                  aria-label="小さく表示"
-                  onClick={() => setZoom((z) => [...ZOOM_STEPS].reverse().find((s) => s < z - 0.005) ?? ZOOM_MIN)}
-                  disabled={zoom <= ZOOM_MIN + 0.005}
-                >
-                  －
-                </button>
-                <span className="zoom">{Math.round(zoom * 100)}%</span>
-                <button
-                  type="button"
-                  className="btn"
-                  aria-label="大きく表示"
-                  onClick={() => setZoom((z) => ZOOM_STEPS.find((s) => s > z + 0.005) ?? ZOOM_MAX)}
-                  disabled={zoom >= ZOOM_MAX - 0.005}
-                >
-                  ＋
-                </button>
-                <button
-                  type="button"
-                  className={`btn toggle ${autoZoom ? 'on' : ''}`}
-                  aria-pressed={autoZoom}
-                  onClick={() => setAutoZoom((z) => !z)}
-                >
-                  読む所に寄る
-                </button>
-              </div>
-            </>
+            <button
+              type="button"
+              className={`btn toggle ${autoZoom ? 'on' : ''}`}
+              aria-pressed={autoZoom}
+              onClick={() => setAutoZoom((z) => !z)}
+            >
+              読む所に寄る
+            </button>
           )}
+
+          <label className="rate">
+            <span>速さ {rate.toFixed(1)}</span>
+            <input
+              type="range"
+              min={RATE_MIN}
+              max={RATE_MAX}
+              step={0.1}
+              value={rate}
+              onChange={(e) => setRate(Number(e.target.value))}
+            />
+          </label>
 
           <div className="group" role="group" aria-label="声">
             <button
@@ -1135,18 +1106,6 @@ export default function App() {
               </select>
             )}
           </div>
-
-          <label className="rate">
-            <span>速さ {rate.toFixed(1)}</span>
-            <input
-              type="range"
-              min={RATE_MIN}
-              max={RATE_MAX}
-              step={0.1}
-              value={rate}
-              onChange={(e) => setRate(Number(e.target.value))}
-            />
-          </label>
 
           <button type="button" className="btn hide-chrome" onClick={() => setChromeHidden(true)}>
             隠す（スペース）

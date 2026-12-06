@@ -103,8 +103,7 @@
   border-color: var(--danger);
 }
 
-.page-count,
-.zoom {
+.page-count {
   min-width: 4.5em;
   text-align: center;
   font-weight: 700;
