@@ -133,7 +133,8 @@ function cameraShows(cam: Camera, b: Box): boolean {
 const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
 /** 100% = ページ全体が画面に収まる大きさ */
-const ZOOM_STEPS = [0.6, 0.75, 0.9, 1, 1.25, 1.5, 2, 2.5, 3]
+/** 100% はページ全体が画面にちょうど収まる大きさ。それより小さくしても使い道がないので、縮めるのは 100% まで */
+const ZOOM_STEPS = [1, 1.25, 1.5, 2, 2.5, 3]
 const ZOOM_MIN = ZOOM_STEPS[0]
 const ZOOM_MAX = ZOOM_STEPS[ZOOM_STEPS.length - 1]
 const clampZoom = (z: number) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z))
