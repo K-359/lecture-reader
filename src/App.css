@@ -1,6 +1,7 @@
 .app {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  /* 上の操作バー・PDF・読み取り欄・下の帯。下の帯は全画面のときも同じ場所に出す */
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
   height: 100dvh;
 }
 
@@ -35,6 +36,11 @@
 
 .edge-menu {
   margin-left: auto;
+}
+
+/* 「メニュー」と「閉じる」で幅が変わると、隣のボタンがずれるので幅をそろえる */
+.btn.menu-toggle {
+  min-width: 6.5em;
 }
 
 .floating-status {
@@ -136,6 +142,8 @@
   overflow: auto;
   padding: 8px;
   background: var(--bg);
+  /* ピンチはアプリが受け取って PDF だけを拡大する（ブラウザが画面全体を拡大しないように） */
+  touch-action: pan-x pan-y;
 }
 
 .viewer.dragging {
@@ -174,7 +182,7 @@
 .page-canvas {
   display: block;
   cursor: crosshair;
-  touch-action: manipulation;
+  touch-action: pan-x pan-y;
 }
 
 .marker {
@@ -370,12 +378,12 @@
 /* ---------- 下の読み取り結果 ---------- */
 .reader {
   display: grid;
-  grid-template-columns: 1fr auto;
-  grid-template-rows: auto 1fr auto;
-  gap: 8px 16px;
-  /* 高さを固定する。文の長さで高さが変わると、PDF の大きさまで変わって画面が揺れるため */
-  height: clamp(170px, 30dvh, 340px);
-  padding: 12px 16px 16px;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  /* 高さを固定する。文の長さで高さが変わると、PDF の大きさまで変わって画面が揺れるため。
+     ボタンは下の帯にあるので、ここは文字だけ */
+  height: clamp(130px, 22dvh, 280px);
+  padding: 12px 16px;
   background: #000;
   border-top: 4px solid var(--accent);
 }
@@ -423,31 +431,6 @@
   margin: 0;
   font-size: 0.8rem;
   color: var(--muted);
-}
-
-.reader-actions {
-  grid-column: 2;
-  grid-row: 2 / span 2;
-  display: grid;
-  grid-template-columns: repeat(2, auto);
-  align-content: start;
-  gap: 8px;
-}
-
-.reader-actions .wide {
-  grid-column: 1 / -1;
-}
-
-@media (max-width: 700px) {
-  .reader {
-    grid-template-columns: 1fr;
-  }
-
-  .reader-actions {
-    grid-column: 1;
-    grid-row: auto;
-    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
-  }
 }
 
 /* 全画面のときは PDF の周りの隙間もなくし、そのぶん PDF を大きく出す */

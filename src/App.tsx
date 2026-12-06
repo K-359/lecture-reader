@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react'
 import { explainAt, readAt, type ExplainStep, type ExplainSummary, type ExplainTarget, type Explanation } from './lib/api'
 import { LOGIN_REQUIRED_EVENT } from './lib/apiFetch'
 import { captureAround, captureRegion } from './lib/capture'
@@ -12,7 +12,7 @@ import {
   savedExplanations,
   type RecentFile,
 } from './lib/library'
-import { isCancelled, openPdf, pageAspect, renderPage, type PDFDocumentProxy, type PDFPageProxy } from './lib/pdf'
+import { isCancelled, openPdf, pageAspect, paintPage, type PDFDocumentProxy, type PDFPageProxy } from './lib/pdf'
 import {
   fetchAzureVoices,
   fetchVoicevoxStyles,
@@ -134,6 +134,27 @@ const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: r
 
 /** 100% = ページ全体が画面に収まる大きさ */
 const ZOOM_STEPS = [0.6, 0.75, 0.9, 1, 1.25, 1.5, 2, 2.5, 3]
+const ZOOM_MIN = ZOOM_STEPS[0]
+const ZOOM_MAX = ZOOM_STEPS[ZOOM_STEPS.length - 1]
+const clampZoom = (z: number) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z))
+/** ピンチで 100% の近くまで戻したら、ちょうど 100%（画面に収まる大きさ）にそろえる */
+const ZOOM_SNAP = 0.08
+
+/** ピンチ（2本指・トラックパッド・Ctrl+ホイール）の途中の様子 */
+type Pinch = {
+  source: 'touch' | 'gesture' | 'wheel'
+  /** つまみ始めた位置と、今の位置（画面の座標） */
+  x0: number
+  y0: number
+  x: number
+  y: number
+  /** つまみ始めた位置の、ページの中での位置（0〜1） */
+  fx: number
+  fy: number
+  zoom0: number
+  /** つまみ始めからの拡大の倍率 */
+  scale: number
+}
 const RATE_MIN = 0.6
 const RATE_MAX = 2
 /** VOICEVOX は手元の PC で動かすものなので、開発中（npm run dev）だけ選べるようにする */
@@ -149,7 +170,7 @@ export default function App() {
   const [fileName, setFileName] = useState('')
   const [pageNumber, setPageNumber] = useState(1)
   const [page, setPage] = useState<PDFPageProxy | null>(null)
-  const [zoomIndex, setZoomIndex] = useState(3)
+  const [zoom, setZoom] = useState(1)
   const [rate, setRate] = useState(() => loadNumber('rate', 1))
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   const [text, setText] = useState('')
@@ -192,6 +213,11 @@ export default function App() {
   const cameraRef = useRef<Camera>(CAMERA_HOME)
 
   const viewerRef = useRef<HTMLDivElement>(null)
+  const pageRef = useRef<HTMLDivElement>(null)
+  const zoomRef = useRef(zoom)
+  const pinchRef = useRef<Pinch | null>(null)
+  /** ピンチを終えて拡大率を変えたあと、つまんだ場所が指の下に来るようにスクロールする */
+  const pendingScrollRef = useRef<{ fx: number; fy: number; x: number; y: number } | null>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const abortRef = useRef<AbortController | null>(null)
@@ -326,7 +352,7 @@ export default function App() {
   // ページを描く。100% のときはページ全体が表示領域にちょうど収まる大きさ。画素数は画面の解像度に合わせる
   const aspect = page ? pageAspect(page) : 1.414
   const fitWidth = Math.min(viewerSize.width, viewerSize.height / aspect)
-  const cssWidth = Math.max(200, Math.floor(fitWidth * ZOOM_STEPS[zoomIndex]))
+  const cssWidth = Math.max(200, Math.floor(fitWidth * zoom))
   const cssHeight = Math.floor(cssWidth * aspect)
   const pageFits = cssWidth <= viewerSize.width + 1 && cssHeight <= viewerSize.height + 1
   const viewerWidth = viewerSize.width
@@ -336,7 +362,7 @@ export default function App() {
   useEffect(() => {
     const canvas = canvasRef.current
     if (!page || !canvas || viewerWidth === 0) return
-    const task = renderPage(page, canvas, cssWidth * (window.devicePixelRatio || 1) * renderScale)
+    const task = paintPage(page, canvas, cssWidth * (window.devicePixelRatio || 1) * renderScale)
     task.promise.catch((e: unknown) => {
       if (!isCancelled(e)) setStatus({ kind: 'error', message: 'ページを表示できませんでした。' })
     })
@@ -571,6 +597,12 @@ export default function App() {
   // （拡大してはみ出しているときは、指のドラッグをスクロールに使う）
 
   const onPointerDown = (e: PointerEvent<HTMLCanvasElement>) => {
+    // 2本目の指が触れたらピンチなので、範囲選択はやめる
+    if (pinchRef.current || (dragRef.current && dragRef.current.id !== e.pointerId)) {
+      if (dragRef.current?.active) setSelection(null)
+      dragRef.current = null
+      return
+    }
     suppressClickRef.current = false
     if (!page || e.button !== 0) return
     if (e.pointerType !== 'mouse' && !pageFits) return
@@ -715,6 +747,158 @@ export default function App() {
     localStorage.setItem('autoZoom', autoZoom ? 'on' : 'off')
   }, [autoZoom])
 
+  // ---------- ピンチで拡大・縮小する ----------
+  // iPad は2本指、Mac はトラックパッド（Safari はジェスチャー、Chrome などは Ctrl+ホイールとして届く）。
+  // 指を動かしている間はページを CSS で拡大して見せるだけにし（描き直すと重くてカクつく）、
+  // 指を離したときに拡大率を決めて、細かく描き直す。
+
+  useEffect(() => {
+    zoomRef.current = zoom
+  }, [zoom])
+
+  useEffect(() => {
+    const viewer = viewerRef.current
+    if (!viewer) return
+
+    const preview = () => {
+      const p = pinchRef.current
+      const el = pageRef.current
+      if (!p || !el) return
+      const s = clampZoom(p.zoom0 * p.scale) / p.zoom0
+      el.style.transformOrigin = `${p.fx * 100}% ${p.fy * 100}%`
+      el.style.transform = `translate(${p.x - p.x0}px, ${p.y - p.y0}px) scale(${s})`
+    }
+
+    const begin = (source: Pinch['source'], x: number, y: number) => {
+      const el = pageRef.current
+      if (!el) return
+      const r = el.getBoundingClientRect()
+      pinchRef.current = {
+        source,
+        x0: x,
+        y0: y,
+        x,
+        y,
+        fx: Math.min(1, Math.max(0, (x - r.left) / r.width)),
+        fy: Math.min(1, Math.max(0, (y - r.top) / r.height)),
+        zoom0: zoomRef.current,
+        scale: 1,
+      }
+      if (dragRef.current?.active) setSelection(null)
+      dragRef.current = null
+      suppressClickRef.current = true
+    }
+
+    const end = () => {
+      const p = pinchRef.current
+      pinchRef.current = null
+      if (!p) return
+      let next = clampZoom(p.zoom0 * p.scale)
+      if (Math.abs(next - 1) < ZOOM_SNAP) next = 1
+      if (Math.abs(next - p.zoom0) < 0.01) {
+        if (pageRef.current) pageRef.current.style.transform = ''
+        return
+      }
+      // つまんだページの中の点が、指を離した位置に来るようにする
+      pendingScrollRef.current = { fx: p.fx, fy: p.fy, x: p.x, y: p.y }
+      setZoom(next)
+    }
+
+    const twoFingers = (t: TouchList) => ({
+      x: (t[0].clientX + t[1].clientX) / 2,
+      y: (t[0].clientY + t[1].clientY) / 2,
+      d: Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY),
+    })
+    let d0 = 1
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 2) return
+      if (e.cancelable) e.preventDefault()
+      const f = twoFingers(e.touches)
+      begin('touch', f.x, f.y)
+      d0 = Math.max(1, f.d)
+    }
+    const onTouchMove = (e: TouchEvent) => {
+      const p = pinchRef.current
+      if (p?.source !== 'touch' || e.touches.length < 2) return
+      if (e.cancelable) e.preventDefault()
+      const f = twoFingers(e.touches)
+      p.scale = f.d / d0
+      p.x = f.x
+      p.y = f.y
+      preview()
+    }
+    const onTouchEnd = (e: TouchEvent) => {
+      if (pinchRef.current?.source === 'touch' && e.touches.length < 2) end()
+    }
+
+    // Safari だけのジェスチャーイベント。iPad では2本指のタッチと一緒に届くので、そちらに任せる
+    type GestureEvent = Event & { scale: number; clientX: number; clientY: number }
+    const onGestureStart = (e: Event) => {
+      e.preventDefault()
+      const g = e as GestureEvent
+      if (!pinchRef.current) begin('gesture', g.clientX, g.clientY)
+    }
+    const onGestureChange = (e: Event) => {
+      e.preventDefault()
+      const p = pinchRef.current
+      if (p?.source !== 'gesture') return
+      p.scale = (e as GestureEvent).scale
+      preview()
+    }
+    const onGestureEnd = (e: Event) => {
+      e.preventDefault()
+      if (pinchRef.current?.source === 'gesture') end()
+    }
+
+    let wheelTimer = 0
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return
+      e.preventDefault()
+      if (!pinchRef.current) begin('wheel', e.clientX, e.clientY)
+      const p = pinchRef.current
+      if (p?.source !== 'wheel') return
+      p.scale = Math.min(ZOOM_MAX / p.zoom0, Math.max(ZOOM_MIN / p.zoom0, p.scale * Math.exp(-e.deltaY * 0.01)))
+      preview()
+      window.clearTimeout(wheelTimer)
+      wheelTimer = window.setTimeout(end, 250)
+    }
+
+    const opts = { passive: false }
+    viewer.addEventListener('touchstart', onTouchStart, opts)
+    viewer.addEventListener('touchmove', onTouchMove, opts)
+    viewer.addEventListener('touchend', onTouchEnd)
+    viewer.addEventListener('touchcancel', onTouchEnd)
+    viewer.addEventListener('gesturestart', onGestureStart)
+    viewer.addEventListener('gesturechange', onGestureChange)
+    viewer.addEventListener('gestureend', onGestureEnd)
+    viewer.addEventListener('wheel', onWheel, opts)
+    return () => {
+      window.clearTimeout(wheelTimer)
+      viewer.removeEventListener('touchstart', onTouchStart)
+      viewer.removeEventListener('touchmove', onTouchMove)
+      viewer.removeEventListener('touchend', onTouchEnd)
+      viewer.removeEventListener('touchcancel', onTouchEnd)
+      viewer.removeEventListener('gesturestart', onGestureStart)
+      viewer.removeEventListener('gesturechange', onGestureChange)
+      viewer.removeEventListener('gestureend', onGestureEnd)
+      viewer.removeEventListener('wheel', onWheel)
+    }
+  }, [])
+
+  // 拡大率が変わったら、ピンチ中の仮の拡大を外し、つまんだ場所が指の下に来るようスクロールする
+  useLayoutEffect(() => {
+    const el = pageRef.current
+    const viewer = viewerRef.current
+    if (!el) return
+    el.style.transform = ''
+    const s = pendingScrollRef.current
+    pendingScrollRef.current = null
+    if (!s || !viewer) return
+    const r = el.getBoundingClientRect()
+    viewer.scrollLeft += r.left + s.fx * r.width - s.x
+    viewer.scrollTop += r.top + s.fy * r.height - s.y
+  }, [zoom, cssWidth, cssHeight])
+
   // 読んでいる場所が画面の外にあれば、見える所までスクロールする（拡大しているとき）
   useEffect(() => {
     const viewer = viewerRef.current
@@ -766,6 +950,13 @@ export default function App() {
   }, [goTo, pageNumber, stop])
 
   const busy = status.kind === 'reading' || status.kind === 'speaking'
+
+  /** 下の帯の右端。全画面とメニューを開いたときで、同じ場所・同じ大きさのまま文字だけ変わる */
+  const menuButton = (
+    <button type="button" className="btn menu-toggle" aria-expanded={!chromeHidden} onClick={() => setChromeHidden((h) => !h)}>
+      {chromeHidden ? 'メニュー' : '閉じる'}
+    </button>
+  )
 
   return (
     <div
@@ -824,18 +1015,18 @@ export default function App() {
                   type="button"
                   className="btn"
                   aria-label="小さく表示"
-                  onClick={() => setZoomIndex((i) => Math.max(0, i - 1))}
-                  disabled={zoomIndex === 0}
+                  onClick={() => setZoom((z) => [...ZOOM_STEPS].reverse().find((s) => s < z - 0.005) ?? ZOOM_MIN)}
+                  disabled={zoom <= ZOOM_MIN + 0.005}
                 >
                   －
                 </button>
-                <span className="zoom">{Math.round(ZOOM_STEPS[zoomIndex] * 100)}%</span>
+                <span className="zoom">{Math.round(zoom * 100)}%</span>
                 <button
                   type="button"
                   className="btn"
                   aria-label="大きく表示"
-                  onClick={() => setZoomIndex((i) => Math.min(ZOOM_STEPS.length - 1, i + 1))}
-                  disabled={zoomIndex === ZOOM_STEPS.length - 1}
+                  onClick={() => setZoom((z) => ZOOM_STEPS.find((s) => s > z + 0.005) ?? ZOOM_MAX)}
+                  disabled={zoom >= ZOOM_MAX - 0.005}
                 >
                   ＋
                 </button>
@@ -945,7 +1136,7 @@ export default function App() {
 
       <main ref={viewerRef} className={`viewer ${dragging ? 'dragging' : ''}`}>
         {doc ? (
-          <div className="page" style={{ width: cssWidth, height: cssHeight }}>
+          <div ref={pageRef} className="page" style={{ width: cssWidth, height: cssHeight }}>
             <div
               className="page-zoom"
               style={{ transform: `translate(${camera.x * 100}%, ${camera.y * 100}%) scale(${camera.scale})` }}
@@ -1031,61 +1222,6 @@ export default function App() {
         )}
       </main>
 
-      {/* 全画面のときは PDF の上に何も重ねず、操作は下の帯 1 本にまとめる。
-          帯を上下 2 本にすると、4:3 の資料では PDF がかなり小さくなるため。
-          ボタンの位置は読み上げ中かどうかで変えない（見えにくい人が場所で覚えられるように） */}
-      {chromeHidden && (
-        <div className="edge-bar">
-          {doc ? (
-            <>
-              <div className="edge-group">
-                <button type="button" className="btn" onClick={() => step(-1)}>
-                  ▲ 前
-                </button>
-                <button type="button" className="btn" onClick={() => step(1)}>
-                  ▼ 次
-                </button>
-              </div>
-              <div className="edge-group">
-                <button
-                  type="button"
-                  className="btn primary"
-                  onClick={onDetailButton}
-                  // 押せないときも場所は取っておき、ほかのボタンがずれないようにする
-                  style={{ visibility: figure?.showing === 'summary' ? 'visible' : 'hidden' }}
-                >
-                  くわしく
-                </button>
-                <button type="button" className="btn" onClick={() => sayParts(lastSpeechRef.current)} disabled={!text || busy}>
-                  もう一度
-                </button>
-                <button type="button" className="btn stop" onClick={stop} disabled={!busy}>
-                  ■ 止める
-                </button>
-              </div>
-              <div className="edge-group">
-                <button type="button" className="btn" aria-label="前のページ" onClick={() => goTo(pageNumber - 1)} disabled={pageNumber <= 1}>
-                  ◀
-                </button>
-                <span className="page-count" aria-live="polite">
-                  {pageNumber}/{numPages}
-                </span>
-                <button type="button" className="btn" aria-label="次のページ" onClick={() => goTo(pageNumber + 1)} disabled={pageNumber >= numPages}>
-                  ▶
-                </button>
-                <button type="button" className="btn" onClick={() => setChromeHidden(false)}>
-                  メニュー
-                </button>
-              </div>
-            </>
-          ) : (
-            <button type="button" className="btn edge-menu" onClick={() => setChromeHidden(false)}>
-              メニュー
-            </button>
-          )}
-        </div>
-      )}
-
       {!chromeHidden && (
         <footer className="reader" aria-live="polite">
           <div className="reader-status">
@@ -1107,27 +1243,59 @@ export default function App() {
               音声：VOICEVOX:{styles.find((st) => st.id === speaker)?.speaker ?? ''}
             </p>
           )}
-          <div className="reader-actions">
-            {figure?.showing === 'summary' && (
-              <button type="button" className="btn primary wide" onClick={onDetailButton}>
-                くわしく
-              </button>
-            )}
-            <button type="button" className="btn" onClick={() => step(-1)} disabled={!doc}>
-              ▲ 前
-            </button>
-            <button type="button" className="btn" onClick={() => step(1)} disabled={!doc}>
-              ▼ 次
-            </button>
-            <button type="button" className="btn" onClick={() => sayParts(lastSpeechRef.current)} disabled={!text || busy}>
-              もう一度
-            </button>
-            <button type="button" className="btn stop" onClick={stop} disabled={!busy}>
-              ■ 止める
-            </button>
-          </div>
         </footer>
       )}
+
+      {/* 全画面のときは PDF の上に何も重ねず、操作は下の帯 1 本にまとめる。
+          帯を上下 2 本にすると、4:3 の資料では PDF がかなり小さくなるため。
+          ボタンの位置は読み上げ中かどうかでも、メニューを開いても変えない（見えにくい人が場所で覚えられるように）。
+          メニューを開いたときは、読み取り欄がこの帯の上に出る */}
+      <div className="edge-bar">
+        {doc ? (
+          <>
+            <div className="edge-group">
+              <button type="button" className="btn" onClick={() => step(-1)}>
+                ▲ 前
+              </button>
+              <button type="button" className="btn" onClick={() => step(1)}>
+                ▼ 次
+              </button>
+            </div>
+            <div className="edge-group">
+              <button
+                type="button"
+                className="btn primary"
+                onClick={onDetailButton}
+                // 押せないときも場所は取っておき、ほかのボタンがずれないようにする
+                style={{ visibility: figure?.showing === 'summary' ? 'visible' : 'hidden' }}
+              >
+                くわしく
+              </button>
+              <button type="button" className="btn" onClick={() => sayParts(lastSpeechRef.current)} disabled={!text || busy}>
+                もう一度
+              </button>
+              <button type="button" className="btn stop" onClick={stop} disabled={!busy}>
+                ■ 止める
+              </button>
+            </div>
+            <div className="edge-group">
+              <button type="button" className="btn" aria-label="前のページ" onClick={() => goTo(pageNumber - 1)} disabled={pageNumber <= 1}>
+                ◀
+              </button>
+              <span className="page-count" aria-live="polite">
+                {pageNumber}/{numPages}
+              </span>
+              <button type="button" className="btn" aria-label="次のページ" onClick={() => goTo(pageNumber + 1)} disabled={pageNumber >= numPages}>
+                ▶
+              </button>
+              {menuButton}
+            </div>
+          </>
+        ) : (
+          <div className="edge-menu">{menuButton}</div>
+        )}
+      </div>
+
     </div>
   )
 }

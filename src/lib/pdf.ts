@@ -50,6 +50,25 @@ export function renderPage(
   return page.render({ canvas, viewport })
 }
 
+/**
+ * 画面の canvas にページを描く。描き終わるまでは前の絵を残しておき、できあがってから入れ替える
+ * （拡大率を変えたときに、ページが一瞬まっ白になってちらつかないように）。
+ */
+export function paintPage(
+  page: PDFPageProxy,
+  canvas: HTMLCanvasElement,
+  pixelWidth: number,
+): { promise: Promise<void>; cancel: () => void } {
+  const offscreen = document.createElement('canvas')
+  const task = renderPage(page, offscreen, pixelWidth)
+  const promise = task.promise.then(() => {
+    canvas.width = offscreen.width
+    canvas.height = offscreen.height
+    canvas.getContext('2d')?.drawImage(offscreen, 0, 0)
+  })
+  return { promise, cancel: () => task.cancel() }
+}
+
 export function isCancelled(error: unknown): boolean {
   return error instanceof RenderingCancelledException
 }
