@@ -144,9 +144,7 @@ const ZOOM_SNAP = 0.08
 /** ピンチ（2本指・トラックパッド・Ctrl+ホイール）の途中の様子 */
 type Pinch = {
   source: 'touch' | 'gesture' | 'wheel'
-  /** つまみ始めた位置と、今の位置（画面の座標） */
-  x0: number
-  y0: number
+  /** 今の指の位置（画面の座標） */
   x: number
   y: number
   /** つまみ始めた位置の、ページの中での位置（0〜1） */
@@ -155,6 +153,29 @@ type Pinch = {
   zoom0: number
   /** つまみ始めからの拡大の倍率 */
   scale: number
+  /** つまみ始めたときのページの位置と大きさ */
+  page: { left: number; top: number; width: number; height: number }
+  /** ページを置ける範囲（PDF の表示領域の、余白を除いた内側） */
+  area: { left: number; top: number; right: number; bottom: number }
+}
+
+/**
+ * 倍率 s のとき、ページの左上をどこに置くか（画面の座標）。
+ * つまんだ点が指の下に来る位置を基本に、指を離したあと実際に置ける位置の範囲に収める。
+ * 画面より小さいときは真ん中、大きいときは画面の端から内側へ空きができない範囲にする
+ * （2本指で動かしても、ページが画面の外へ出ていかないように）。
+ */
+function pinchTarget(p: Pinch, s: number): { left: number; top: number; width: number; height: number } {
+  const width = p.page.width * s
+  const height = p.page.height * s
+  const place = (want: number, size: number, start: number, end: number) =>
+    size <= end - start ? start + (end - start - size) / 2 : Math.min(start, Math.max(end - size, want))
+  return {
+    left: place(p.x - p.fx * width, width, p.area.left, p.area.right),
+    top: place(p.y - p.fy * height, height, p.area.top, p.area.bottom),
+    width,
+    height,
+  }
 }
 const RATE_MIN = 0.6
 const RATE_MAX = 2
@@ -218,7 +239,7 @@ export default function App() {
   const zoomRef = useRef(zoom)
   const pinchRef = useRef<Pinch | null>(null)
   /** ピンチを終えて拡大率を変えたあと、つまんだ場所が指の下に来るようにスクロールする */
-  const pendingScrollRef = useRef<{ fx: number; fy: number; x: number; y: number } | null>(null)
+  const pendingScrollRef = useRef<{ left: number; top: number } | null>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const abortRef = useRef<AbortController | null>(null)
@@ -766,24 +787,36 @@ export default function App() {
       const el = pageRef.current
       if (!p || !el) return
       const s = clampZoom(p.zoom0 * p.scale) / p.zoom0
-      el.style.transformOrigin = `${p.fx * 100}% ${p.fy * 100}%`
-      el.style.transform = `translate(${p.x - p.x0}px, ${p.y - p.y0}px) scale(${s})`
+      const t = pinchTarget(p, s)
+      el.style.transformOrigin = '0 0'
+      el.style.transform = `translate(${t.left - p.page.left}px, ${t.top - p.page.top}px) scale(${s})`
     }
 
     const begin = (source: Pinch['source'], x: number, y: number) => {
       const el = pageRef.current
       if (!el) return
       const r = el.getBoundingClientRect()
+      const v = viewer.getBoundingClientRect()
+      const cs = getComputedStyle(viewer)
+      const padX = parseFloat(cs.paddingLeft) || 0
+      const padY = parseFloat(cs.paddingTop) || 0
+      const innerLeft = v.left + viewer.clientLeft
+      const innerTop = v.top + viewer.clientTop
       pinchRef.current = {
         source,
-        x0: x,
-        y0: y,
         x,
         y,
         fx: Math.min(1, Math.max(0, (x - r.left) / r.width)),
         fy: Math.min(1, Math.max(0, (y - r.top) / r.height)),
         zoom0: zoomRef.current,
         scale: 1,
+        page: { left: r.left, top: r.top, width: r.width, height: r.height },
+        area: {
+          left: innerLeft + padX,
+          top: innerTop + padY,
+          right: innerLeft + viewer.clientWidth - padX,
+          bottom: innerTop + viewer.clientHeight - padY,
+        },
       }
       if (dragRef.current?.active) setSelection(null)
       dragRef.current = null
@@ -796,12 +829,15 @@ export default function App() {
       if (!p) return
       let next = clampZoom(p.zoom0 * p.scale)
       if (Math.abs(next - 1) < ZOOM_SNAP) next = 1
+      // 指を離した時点で見えていた位置に、ページを置く（拡大率が同じでも、2本指で動かした分はスクロールに変える）
+      const t = pinchTarget(p, next / p.zoom0)
       if (Math.abs(next - p.zoom0) < 0.01) {
         if (pageRef.current) pageRef.current.style.transform = ''
+        viewer.scrollLeft += p.page.left - t.left
+        viewer.scrollTop += p.page.top - t.top
         return
       }
-      // つまんだページの中の点が、指を離した位置に来るようにする
-      pendingScrollRef.current = { fx: p.fx, fy: p.fy, x: p.x, y: p.y }
+      pendingScrollRef.current = { left: t.left, top: t.top }
       setZoom(next)
     }
 
@@ -886,7 +922,7 @@ export default function App() {
     }
   }, [])
 
-  // 拡大率が変わったら、ピンチ中の仮の拡大を外し、つまんだ場所が指の下に来るようスクロールする
+  // 拡大率が変わったら、ピンチ中の仮の拡大を外し、指を離した時点で見えていた位置にページが来るようスクロールする
   useLayoutEffect(() => {
     const el = pageRef.current
     const viewer = viewerRef.current
@@ -896,8 +932,8 @@ export default function App() {
     pendingScrollRef.current = null
     if (!s || !viewer) return
     const r = el.getBoundingClientRect()
-    viewer.scrollLeft += r.left + s.fx * r.width - s.x
-    viewer.scrollTop += r.top + s.fy * r.height - s.y
+    viewer.scrollLeft += r.left - s.left
+    viewer.scrollTop += r.top - s.top
   }, [zoom, cssWidth, cssHeight])
 
   // 読んでいる場所が画面の外にあれば、見える所までスクロールする（拡大しているとき）
