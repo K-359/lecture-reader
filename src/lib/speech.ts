@@ -267,7 +267,35 @@ function synthesizeCached(text: string, opts: SpeakOptions, signal: AbortSignal)
   return p
 }
 
-function play(buffer: AudioBuffer): Promise<void> {
+/** これより小さい音は無音とみなす（-46dB くらい） */
+const SILENCE = 0.005
+/** 無音を削ったあとに残す間（秒）。声の頭と、最後の文の終わり */
+const PAD_HEAD = 0.05
+const PAD_END = 0.08
+/** 文と文の間に残す間（秒）。削りすぎると文がつながって聞こえる */
+const PAD_BETWEEN = 0.35
+
+const voicedCache = new WeakMap<AudioBuffer, { start: number; end: number }>()
+
+/**
+ * 声が入っている範囲（秒）。合成した音声は前後に無音が付いている（Azure の標準の声は後ろに約 1 秒）。
+ * そのまま鳴らすと、声が終わってから「読み終わった」と分かるまで 1 秒ほど遅れ、カメラが戻るのも遅れる
+ */
+function voicedRange(buffer: AudioBuffer): { start: number; end: number } {
+  let range = voicedCache.get(buffer)
+  if (range) return range
+  const data = buffer.getChannelData(0)
+  let first = 0
+  while (first < data.length && Math.abs(data[first]) < SILENCE) first++
+  let last = data.length - 1
+  while (last > first && Math.abs(data[last]) < SILENCE) last--
+  range = first >= data.length ? { start: 0, end: buffer.duration } : { start: first / buffer.sampleRate, end: (last + 1) / buffer.sampleRate }
+  voicedCache.set(buffer, range)
+  return range
+}
+
+/** from 秒から to 秒までを鳴らす */
+function play(buffer: AudioBuffer, from: number, to: number): Promise<void> {
   return new Promise((resolve) => {
     const ctx = getAudioContext()
     const source = ctx.createBufferSource()
@@ -275,7 +303,7 @@ function play(buffer: AudioBuffer): Promise<void> {
     source.connect(ctx.destination)
     source.onended = () => resolve()
     currentSource = source
-    source.start()
+    source.start(0, from, Math.max(0.01, to - from))
   })
 }
 
@@ -301,14 +329,18 @@ async function speakBuffered(parts: string[], starts: number[], opts: SpeakOptio
     if (mySession !== session) return
     if (i === 0) opts.onStart?.()
     opts.onProgress?.(starts[i])
-    // この区切りの中にある切れ目は、音声の長さを文字数で割って、だいたいの時刻に進める
+    // 前後の無音を削って鳴らす（最後の文は終わりもすぐ切る。文と文の間は少し残す）
+    const voiced = voicedRange(buffer)
+    const from = Math.max(0, voiced.start - PAD_HEAD)
+    const to = Math.min(buffer.duration, voiced.end + (i === parts.length - 1 ? PAD_END : PAD_BETWEEN))
+    // この区切りの中にある切れ目は、声の長さを文字数で割って、だいたいの時刻に進める
     const len = parts[i].length
     for (const mark of opts.marks ?? []) {
       if (mark <= starts[i] || mark >= starts[i] + len) continue
-      const delay = (buffer.duration * (mark - starts[i])) / len
+      const delay = voiced.start - from + ((voiced.end - voiced.start) * (mark - starts[i])) / len
       markTimers.push(window.setTimeout(() => mySession === session && opts.onProgress?.(mark), delay * 1000))
     }
-    await play(buffer)
+    await play(buffer, from, to)
     if (mySession !== session) return
   }
   opts.onEnd()
