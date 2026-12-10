@@ -124,12 +124,13 @@
 .rate {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   font-weight: 700;
 }
 
+/* 速さ・寄る・戻るのつまみ。上の操作バーが iPad の横向きで 2 段に収まる長さにする */
 .rate input {
-  width: 180px;
+  width: 120px;
   height: 44px;
   accent-color: var(--accent);
 }

@@ -108,8 +108,15 @@ const CAMERA_MAX = 1.3
 const CAMERA_FILL = 0.85
 /** 範囲が枠の縁からこれより内側に見えていれば、カメラは動かさない */
 const CAMERA_MARGIN = 0.06
-/** 読み終わってから引きに戻るまで（続けて ↓ を押したときに行ったり来たりしないよう少し待つ） */
-const CAMERA_RETURN_MS = 1500
+/**
+ * 読み終わってから引きに戻るまで。読み終わったらすぐ戻すが、続けて ↓ を押したときに
+ * 「戻りかけてまた寄る」と揺れるので、次の読み上げが始まるかどうか分かるくらいだけ待つ
+ */
+const CAMERA_RETURN_MS = 150
+/** 寄る・戻るのにかける時間（秒）。「寄る」「戻る」の調節つまみで変えられる */
+const CAMERA_SEC_MIN = 0.2
+const CAMERA_SEC_MAX = 2
+const CAMERA_SEC_DEFAULT = 0.9
 
 /** 範囲 b がよく見える位置。x, y はページの大きさに対する移動量で、ページの外が見えないように抑える */
 function cameraFor(b: Box): Camera {
@@ -193,6 +200,9 @@ export default function App() {
   const [page, setPage] = useState<PDFPageProxy | null>(null)
   const [zoom, setZoom] = useState(1)
   const [rate, setRate] = useState(() => loadNumber('rate', 1))
+  /** 読む所へ寄る（次の行へ動く）のにかける秒数と、引きに戻るのにかける秒数 */
+  const [zoomInSec, setZoomInSec] = useState(() => loadNumber('zoomInSec', CAMERA_SEC_DEFAULT))
+  const [zoomOutSec, setZoomOutSec] = useState(() => loadNumber('zoomOutSec', CAMERA_SEC_DEFAULT))
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   const [text, setText] = useState('')
   /** saved: 端末に覚えてあった図の説明を使った */
@@ -226,6 +236,8 @@ export default function App() {
     return saved === null ? !prefersReducedMotion() : saved === 'on'
   })
   const [camera, setCamera] = useState<Camera>(CAMERA_HOME)
+  /** 今のカメラの動きにかける秒数（寄るときと戻るときで違う） */
+  const [cameraSec, setCameraSec] = useState(CAMERA_SEC_DEFAULT)
   /** 開いている PDF の ID（中身のハッシュ）。端末に覚えるときに使う */
   const [docId, setDocId] = useState<string | null>(null)
   const [recent, setRecent] = useState<RecentFile[]>([])
@@ -257,6 +269,8 @@ export default function App() {
   }, [pageNumber])
 
   useEffect(() => localStorage.setItem('rate', String(rate)), [rate])
+  useEffect(() => localStorage.setItem('zoomInSec', String(zoomInSec)), [zoomInSec])
+  useEffect(() => localStorage.setItem('zoomOutSec', String(zoomOutSec)), [zoomOutSec])
   useEffect(() => localStorage.setItem('engine', engine), [engine])
   useEffect(() => localStorage.setItem('speaker', String(speaker)), [speaker])
   useEffect(() => localStorage.setItem('azureVoice', azureVoice), [azureVoice])
@@ -417,7 +431,9 @@ export default function App() {
       setStatus({ kind: 'speaking' })
       setVoiceMs(null)
       setVoiceNotice('')
-      setFocus(null)
+      // 読む場所はもう分かっているので、声が出る前から最初の部分を光らせて寄り始める
+      // （声が届くまでの待ち時間に寄り終わり、読み始めと同時に見やすくなっている）
+      setFocus(parts.find((part) => part.box)?.box ?? null)
       speak(joined, {
         engine,
         rate,
@@ -743,26 +759,27 @@ export default function App() {
     stepRef.current = step
   })
 
-  // 読んでいる場所へカメラを寄せる。読み終わったら少し待って引きに戻す
+  // 読む場所へカメラを寄せる（声が出る前から）。読み終わったらすぐ引きに戻す
   useEffect(() => {
-    const move = (next: Camera) => {
+    const move = (next: Camera, sec: number) => {
       cameraRef.current = next
+      setCameraSec(sec)
       setCamera(next)
     }
     if (!cameraOn) {
-      move(CAMERA_HOME)
+      move(CAMERA_HOME, zoomOutSec)
       return
     }
     if (!focus) {
-      const timer = window.setTimeout(() => move(CAMERA_HOME), CAMERA_RETURN_MS)
+      const timer = window.setTimeout(() => move(CAMERA_HOME, zoomOutSec), CAMERA_RETURN_MS)
       return () => window.clearTimeout(timer)
     }
     const next = cameraFor(focus)
     const current = cameraRef.current
     // 次の行が今の画面の中に見えていて、寄り具合もほぼ同じなら動かさない（細かく動くと酔うため）
     if (cameraShows(current, focus) && Math.abs(current.scale - next.scale) < 0.12) return
-    move(next)
-  }, [focus, cameraOn])
+    move(next, zoomInSec)
+  }, [focus, cameraOn, zoomInSec, zoomOutSec])
 
   useEffect(() => {
     localStorage.setItem('autoZoom', autoZoom ? 'on' : 'off')
@@ -1037,6 +1054,34 @@ export default function App() {
               読む所に寄る
             </button>
           )}
+          {doc && autoZoom && (
+            <>
+              <label className="rate">
+                <span>寄る {zoomInSec.toFixed(1)}秒</span>
+                <input
+                  type="range"
+                  aria-label="読む所に寄るのにかける時間"
+                  min={CAMERA_SEC_MIN}
+                  max={CAMERA_SEC_MAX}
+                  step={0.1}
+                  value={zoomInSec}
+                  onChange={(e) => setZoomInSec(Number(e.target.value))}
+                />
+              </label>
+              <label className="rate">
+                <span>戻る {zoomOutSec.toFixed(1)}秒</span>
+                <input
+                  type="range"
+                  aria-label="ページ全体に戻るのにかける時間"
+                  min={CAMERA_SEC_MIN}
+                  max={CAMERA_SEC_MAX}
+                  step={0.1}
+                  value={zoomOutSec}
+                  onChange={(e) => setZoomOutSec(Number(e.target.value))}
+                />
+              </label>
+            </>
+          )}
 
           <label className="rate">
             <span>速さ {rate.toFixed(1)}</span>
@@ -1135,7 +1180,10 @@ export default function App() {
           <div ref={pageRef} className="page" style={{ width: cssWidth, height: cssHeight }}>
             <div
               className="page-zoom"
-              style={{ transform: `translate(${camera.x * 100}%, ${camera.y * 100}%) scale(${camera.scale})` }}
+              style={{
+                transform: `translate(${camera.x * 100}%, ${camera.y * 100}%) scale(${camera.scale})`,
+                transitionDuration: `${cameraSec}s`,
+              }}
             >
               <canvas
                 ref={canvasRef}
