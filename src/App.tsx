@@ -108,11 +108,6 @@ const CAMERA_MAX = 1.3
 const CAMERA_FILL = 0.85
 /** 範囲が枠の縁からこれより内側に見えていれば、カメラは動かさない */
 const CAMERA_MARGIN = 0.06
-/**
- * 読み終わってから引きに戻るまで。読み終わったらすぐ戻すが、続けて ↓ を押したときに
- * 「戻りかけてまた寄る」と揺れるので、次の読み上げが始まるかどうか分かるくらいだけ待つ
- */
-const CAMERA_RETURN_MS = 150
 /** 寄る・戻るのにかける時間（秒）。「寄る」「戻る」の調節つまみで変えられる */
 const CAMERA_SEC_MIN = 0.2
 const CAMERA_SEC_MAX = 2
@@ -759,7 +754,10 @@ export default function App() {
     stepRef.current = step
   })
 
-  // 読む場所へカメラを寄せる（声が出る前から）。読み終わったらすぐ引きに戻す
+  // 読む場所へカメラを寄せる（声が出る前から）。声が終わったらその瞬間に引きに戻す。
+  // ただし次の読み取りの途中（↓ を続けて押したときなど）は、今の位置のまま次の場所が分かるのを待つ
+  // （いったん戻りかけてまた寄ると、揺れて見えるため）
+  const readingNext = status.kind === 'reading'
   useEffect(() => {
     const move = (next: Camera, sec: number) => {
       cameraRef.current = next
@@ -771,15 +769,15 @@ export default function App() {
       return
     }
     if (!focus) {
-      const timer = window.setTimeout(() => move(CAMERA_HOME, zoomOutSec), CAMERA_RETURN_MS)
-      return () => window.clearTimeout(timer)
+      if (!readingNext) move(CAMERA_HOME, zoomOutSec)
+      return
     }
     const next = cameraFor(focus)
     const current = cameraRef.current
     // 次の行が今の画面の中に見えていて、寄り具合もほぼ同じなら動かさない（細かく動くと酔うため）
     if (cameraShows(current, focus) && Math.abs(current.scale - next.scale) < 0.12) return
     move(next, zoomInSec)
-  }, [focus, cameraOn, zoomInSec, zoomOutSec])
+  }, [focus, cameraOn, zoomInSec, zoomOutSec, readingNext])
 
   useEffect(() => {
     localStorage.setItem('autoZoom', autoZoom ? 'on' : 'off')
