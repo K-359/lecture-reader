@@ -2,6 +2,8 @@
   display: grid;
   /* 上の操作バー・PDF・読み取り欄・下の帯。下の帯は全画面のときも同じ場所に出す */
   grid-template-rows: auto minmax(0, 1fr) auto auto;
+  /* 中身が広くても、画面の横幅より広げない */
+  grid-template-columns: minmax(0, 1fr);
   height: 100dvh;
 }
 
@@ -14,20 +16,39 @@
   margin-left: auto;
 }
 
-/* 全画面のときに PDF の下に出す操作の帯。PDF には重ねない */
+/* 全画面のときに PDF の下に出す操作の帯。PDF には重ねない。
+   高さ（--edge-bar-height）は App.tsx で決める。画面に余りがあれば高くし、ボタンも文字もそれに合わせて大きくする */
 .edge-bar {
+  --bar-h: var(--edge-bar-height, 68px);
+  --btn-pad: clamp(10px, min(calc(var(--bar-h) * 0.2), 1.4vw), 22px);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
+  box-sizing: border-box;
+  height: var(--bar-h);
   padding: 6px 12px;
   background: #000;
+  /* 押しやすさには高さが効くので、帯が高くなったらボタンは高くし、文字は横幅に収まる程度に少しだけ大きくする */
+  /* 横幅でも抑える（iPad mini の横向き 1133px でも 1 行に収まるように） */
+  font-size: clamp(22px, min(calc(var(--bar-h) * 0.24), 2.1vw), 26px);
 }
 
 .edge-group {
   display: flex;
   align-items: center;
+  height: 100%;
   gap: 8px;
+}
+
+.edge-bar .btn {
+  flex-shrink: 0;
+  height: 100%;
+  min-width: min(calc(var(--bar-h) * 0.9), 7.5vw);
+  padding: 0 var(--btn-pad);
+  font-size: inherit;
+  white-space: nowrap;
+  border-radius: calc(var(--bar-h) * 0.16);
 }
 
 .edge-bar .page-count {
@@ -39,8 +60,8 @@
 }
 
 /* 「メニュー」と「閉じる」で幅が変わると、隣のボタンがずれるので幅をそろえる */
-.btn.menu-toggle {
-  min-width: 6.5em;
+.edge-bar .btn.menu-toggle {
+  min-width: calc(4.5em + 2 * var(--btn-pad));
 }
 
 .floating-status {

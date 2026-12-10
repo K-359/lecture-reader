@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent } from 'react'
 import { explainAt, readAt, type ExplainStep, type ExplainSummary, type ExplainTarget, type Explanation } from './lib/api'
 import { LOGIN_REQUIRED_EVENT } from './lib/apiFetch'
 import { captureAround, captureRegion } from './lib/capture'
@@ -113,6 +113,13 @@ const CAMERA_SEC_MIN = 0.2
 const CAMERA_SEC_MAX = 2
 const CAMERA_SEC_DEFAULT = 0.9
 
+/**
+ * 下の帯の高さ（px）。全画面で PDF を画面いっぱいに出したときに上下に余る分だけ、帯を高くしてボタンを大きくする
+ * （横長のスライドを横向きの iPad に出すと余る）。余りがなければ最小のまま（PDF は小さくしない）
+ */
+const EDGE_BAR_MIN = 68
+const EDGE_BAR_MAX = 112
+
 /** 範囲 b がよく見える位置。x, y はページの大きさに対する移動量で、ページの外が見えないように抑える */
 function cameraFor(b: Box): Camera {
   const fit = Math.min(CAMERA_FILL / (b.right - b.left), CAMERA_FILL / (b.bottom - b.top))
@@ -223,6 +230,7 @@ export default function App() {
   const [selection, setSelection] = useState<Box | null>(null)
   const [dragging, setDragging] = useState(false)
   const [viewerSize, setViewerSize] = useState({ width: 0, height: 0 })
+  const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight })
   /** 上の操作バーと下の読み取り欄を隠して、PDF を広く見せる */
   const [chromeHidden, setChromeHidden] = useState(false)
   /** 読んでいる場所へ少し拡大して寄る。動きが苦手な設定（視差効果を減らす）の人は、既定で切る */
@@ -301,6 +309,12 @@ export default function App() {
       alive = false
     }
   }, [engine])
+
+  useEffect(() => {
+    const onResize = () => setWindowSize({ width: window.innerWidth, height: window.innerHeight })
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
 
   // 表示領域の大きさに合わせてページを描くため、大きさの変化を見張る
   useEffect(() => {
@@ -381,6 +395,10 @@ export default function App() {
 
   // ページを描く。100% のときはページ全体が表示領域にちょうど収まる大きさ。画素数は画面の解像度に合わせる
   const aspect = page ? pageAspect(page) : 1.414
+  // 全画面のときの余りで帯の高さを決める。メニューを開いたときも同じ高さにして、ボタンの位置と大きさを変えない
+  const edgeBarHeight = page
+    ? Math.round(Math.min(EDGE_BAR_MAX, Math.max(EDGE_BAR_MIN, windowSize.height - windowSize.width * aspect)))
+    : EDGE_BAR_MIN
   const fitWidth = Math.min(viewerSize.width, viewerSize.height / aspect)
   const cssWidth = Math.max(200, Math.floor(fitWidth * zoom))
   const cssHeight = Math.floor(cssWidth * aspect)
@@ -1012,6 +1030,7 @@ export default function App() {
   return (
     <div
       className={`app ${chromeHidden ? 'chrome-hidden' : ''}`}
+      style={{ '--edge-bar-height': `${edgeBarHeight}px` } as CSSProperties}
       onDragOver={(e) => {
         e.preventDefault()
         setDragging(true)
