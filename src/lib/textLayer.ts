@@ -1,5 +1,6 @@
 import { Util, type PDFPageProxy } from 'pdfjs-dist'
 import type { ReadUnit } from './api'
+import { drawnTextRuns, type DrawnRun } from './drawnText'
 
 /**
  * PDF に埋め込まれた文字データから、クリックした位置の「1行」や「まとまり」を取り出す。
@@ -54,7 +55,7 @@ function union(a: Box, b: Box): Box {
 
 async function buildLines(page: PDFPageProxy) {
   const viewport = page.getViewport({ scale: 1 })
-  const content = await page.getTextContent()
+  const [content, drawn] = await Promise.all([page.getTextContent(), drawnTextRuns(page)])
 
   const runs: Run[] = []
   for (const item of content.items) {
@@ -113,8 +114,26 @@ async function buildLines(page: PDFPageProxy) {
       baseline: g[0].baseline,
     }
   })
+  widenToDrawn(lines, drawn)
   lines.sort((a, b) => a.box.top - b.box.top)
   return { lines, width: viewport.width, height: viewport.height }
+}
+
+/**
+ * 行の枠を、文字が実際に描かれた範囲まで広げる（文字データの幅が足りない PDF のため。drawnText.ts を参照）。
+ * 同じ高さにあって、行の中か行の端のすぐ隣から描かれ始めたものだけを足す。広げるだけで、狭めはしない
+ */
+function widenToDrawn(lines: Line[], drawn: DrawnRun[]) {
+  const sorted = [...drawn].sort((a, b) => a.left - b.left)
+  for (const line of lines) {
+    for (const d of sorted) {
+      const size = Math.min(line.size, d.size)
+      if (Math.abs(d.baseline - line.baseline) >= size * 0.5) continue
+      if (d.left > line.box.right + size * 0.5 || d.right < line.box.left - size * 0.5) continue
+      line.box.left = Math.min(line.box.left, d.left)
+      line.box.right = Math.max(line.box.right, d.right)
+    }
+  }
 }
 
 function getLines(page: PDFPageProxy) {
