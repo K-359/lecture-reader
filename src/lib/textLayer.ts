@@ -34,6 +34,11 @@ const ASCII_WORD = /[A-Za-z0-9]/
 /** 行頭の箇条書きの印・番号 */
 const BULLET = /^\s*([•・●○◦▪■□◆◇▶►‣\-–*]|\d+[.)．、]|[①-⑳]|[(（]\d+[)）])\s*/
 const SYMBOL_BULLET = /^\s*[•・●○◦▪■□◆◇▶►‣\-–*]\s*/
+/**
+ * 箇条書きの印が、文字の対応表にない記号（Wingdings など）で描かれていると、制御文字や私用領域の文字として取り出される。
+ * 細い1文字だけのものは「•」とみなす（そうしないと箇条書きの区切りが分からず、リスト全体が1つのまとまりになる）
+ */
+const UNMAPPED_MARK = /^[\u0080-\u009f\ue000-\uf8ff]$/
 
 const linesCache = new WeakMap<PDFPageProxy, Promise<{ lines: Line[]; width: number; height: number }>>()
 
@@ -71,7 +76,7 @@ async function buildLines(page: PDFPageProxy) {
     const left = tx[4]
     const baseline = tx[5]
     runs.push({
-      str,
+      str: UNMAPPED_MARK.test(str.trim()) && item.width <= size * 0.8 ? '•' : str,
       size,
       baseline,
       box: { left, right: left + item.width, top: baseline - size * 0.9, bottom: baseline + size * 0.2 },
