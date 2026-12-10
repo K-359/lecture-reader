@@ -20,7 +20,8 @@
    高さ（--edge-bar-height）は App.tsx で決める。画面に余りがあれば高くし、ボタンも文字もそれに合わせて大きくする */
 .edge-bar {
   --bar-h: var(--edge-bar-height, 68px);
-  --btn-pad: clamp(10px, min(calc(var(--bar-h) * 0.2), 1.4vw), 22px);
+  /* ボタン左右の余白。帯の高さと画面の横幅に合わせて広げる（横幅いっぱいまで、ボタンを横にも大きくする） */
+  --btn-pad: clamp(14px, min(calc(var(--bar-h) * 0.26), 2.2vw), 28px);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -44,7 +45,7 @@
 .edge-bar .btn {
   flex-shrink: 0;
   height: 100%;
-  min-width: min(calc(var(--bar-h) * 0.9), 7.5vw);
+  min-width: min(var(--bar-h), 9vw);
   padding: 0 var(--btn-pad);
   font-size: inherit;
   white-space: nowrap;

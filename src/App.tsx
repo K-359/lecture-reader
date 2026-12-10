@@ -265,8 +265,6 @@ export default function App() {
   /** ↓↑を続けて押したとき、前の押下の位置が決まってから次を決める */
   const navRef = useRef<Promise<void>>(Promise.resolve())
   const pageNumberRef = useRef(pageNumber)
-  /** 最後に読み上げたもの（「もう一度」で、光らせ方も含めて読み直す） */
-  const lastSpeechRef = useRef<Segment[]>([])
   useEffect(() => {
     pageNumberRef.current = pageNumber
   }, [pageNumber])
@@ -431,7 +429,6 @@ export default function App() {
    */
   const sayParts = useCallback(
     (segments: Segment[], startedAt = performance.now()) => {
-      lastSpeechRef.current = segments
       const parts = segments.map((seg) => ({ ...seg, text: toSpeakable(seg.text) })).filter((seg) => seg.text)
       let joined = ''
       const starts: number[] = []
@@ -1331,9 +1328,6 @@ export default function App() {
                 style={{ visibility: figure?.showing === 'summary' ? 'visible' : 'hidden' }}
               >
                 くわしく
-              </button>
-              <button type="button" className="btn" onClick={() => sayParts(lastSpeechRef.current)} disabled={!text || busy}>
-                もう一度
               </button>
               <button type="button" className="btn stop" onClick={stop} disabled={!busy}>
                 ■ 止める
