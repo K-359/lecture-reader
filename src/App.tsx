@@ -12,7 +12,7 @@ import {
   savedExplanations,
   type RecentFile,
 } from './lib/library'
-import { isCancelled, openPdf, pageAspect, paintPage, type PDFDocumentProxy, type PDFPageProxy } from './lib/pdf'
+import { getPage, isCancelled, openPdf, pageAspect, paintPage, type PDFDocumentProxy, type PDFPageProxy } from './lib/pdf'
 import {
   fetchAzureVoices,
   fetchVoicevoxStyles,
@@ -360,7 +360,7 @@ export default function App() {
   useEffect(() => {
     if (!doc) return
     let alive = true
-    void doc.getPage(pageNumber).then((p) => {
+    void getPage(doc, pageNumber).then((p) => {
       if (!alive) return
       prefetchText(p)
       setPage(p)
@@ -700,7 +700,7 @@ export default function App() {
     if (!doc) return
     const cur = cursorRef.current
     let n = cur?.pageNumber ?? pageNumberRef.current
-    let p = await doc.getPage(n)
+    let p = await getPage(doc, n)
     let items = await readingItems(p)
     if (items.length === 0) {
       say('このページは順に読めません。読みたい場所を押してください。')
@@ -715,7 +715,7 @@ export default function App() {
         say(dir === 1 ? '最後のページの終わりです。' : '最初のページの始めです。')
         return
       }
-      p = await doc.getPage(n)
+      p = await getPage(doc, n)
       items = await readingItems(p)
       turned = true
       if (items.length === 0) {

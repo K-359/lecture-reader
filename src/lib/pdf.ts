@@ -7,6 +7,7 @@ import {
   type RenderTask,
 } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import { rememberPageDoc } from './fontRepair'
 
 GlobalWorkerOptions.workerSrc = workerUrl
 
@@ -16,7 +17,10 @@ export type { PDFDocumentProxy, PDFPageProxy }
 const ASSETS = `${import.meta.env.BASE_URL}pdfjs/`
 
 export async function openPdf(file: File): Promise<PDFDocumentProxy> {
-  const data = new Uint8Array(await file.arrayBuffer())
+  return openPdfData(new Uint8Array(await file.arrayBuffer()))
+}
+
+export function openPdfData(data: Uint8Array): Promise<PDFDocumentProxy> {
   return getDocument({
     data,
     // フォントを埋め込んでいない日本語の PDF は、文字の対応表（CMap）がないと文字が全部消える
@@ -26,6 +30,16 @@ export async function openPdf(file: File): Promise<PDFDocumentProxy> {
     wasmUrl: `${ASSETS}wasm/`,
     iccUrl: `${ASSETS}iccs/`,
   }).promise
+}
+
+/**
+ * ページを開く。どの PDF のページかを覚えておき、文字データが化けていたときに
+ * 対応表を直した PDF の同じページを探せるようにする（fontRepair.ts）
+ */
+export async function getPage(doc: PDFDocumentProxy, pageNumber: number): Promise<PDFPageProxy> {
+  const page = await doc.getPage(pageNumber)
+  rememberPageDoc(page, doc)
+  return page
 }
 
 /** ページの縦横比（高さ / 幅） */

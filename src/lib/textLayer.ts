@@ -1,6 +1,8 @@
 import { Util, type PDFPageProxy } from 'pdfjs-dist'
 import type { ReadUnit } from './api'
 import { drawnTextRuns, type DrawnRun } from './drawnText'
+import { repairedPage } from './fontRepair'
+import { openPdfData } from './pdf'
 
 /**
  * PDF に埋め込まれた文字データから、クリックした位置の「1行」や「まとまり」を取り出す。
@@ -40,7 +42,7 @@ const SYMBOL_BULLET = /^\s*[•・●○◦▪■□◆◇▶►‣\-–*]\s*/
  */
 const UNMAPPED_MARK = /^[\u0080-\u009f\ue000-\uf8ff]$/
 
-const linesCache = new WeakMap<PDFPageProxy, Promise<{ lines: Line[]; width: number; height: number }>>()
+const linesCache = new WeakMap<PDFPageProxy, Promise<PageLines>>()
 
 function needsSpace(prev: string, next: string): boolean {
   const a = prev.at(-1) ?? ''
@@ -58,7 +60,9 @@ function union(a: Box, b: Box): Box {
   }
 }
 
-async function buildLines(page: PDFPageProxy) {
+type PageLines = { lines: Line[]; width: number; height: number }
+
+async function buildLines(page: PDFPageProxy): Promise<PageLines> {
   const viewport = page.getViewport({ scale: 1 })
   const [content, drawn] = await Promise.all([page.getTextContent(), drawnTextRuns(page)])
 
@@ -121,7 +125,20 @@ async function buildLines(page: PDFPageProxy) {
   })
   widenToDrawn(lines, drawn)
   lines.sort((a, b) => a.box.top - b.box.top)
-  return { lines, width: viewport.width, height: viewport.height }
+  const result: PageLines = { lines, width: viewport.width, height: viewport.height }
+
+  // 文字化けしている行があれば、埋め込みフォントから文字の対応表を直した PDF で取り出し直す（fontRepair.ts）。
+  // 直した方が化けている行が少ないときだけ使う。直せなければ、化けた行は今まで通り AI で書き起こす
+  const garbledCount = (ls: Line[]) => ls.filter((l) => looksGarbled(l.text)).length
+  const before = garbledCount(lines)
+  if (before > 0) {
+    const fixed = await repairedPage(page, openPdfData).catch(() => null)
+    if (fixed) {
+      const better = await buildLines(fixed)
+      if (garbledCount(better.lines) < before) return better
+    }
+  }
+  return result
 }
 
 /**
