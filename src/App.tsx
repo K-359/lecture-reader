@@ -25,6 +25,7 @@ import {
   type VoicevoxStyle,
 } from './lib/speech'
 import { looksLikeCode } from './lib/codeSpeech'
+import { useHoldRepeat } from './lib/useHoldRepeat'
 import { toSpeakable } from './lib/speechText'
 import { indexNear, indexOfHit, readingItems, type ReadingItem } from './lib/readingOrder'
 import { findTextAt, pageHasText, prefetchText, type Box, type TextHit } from './lib/textLayer'
@@ -119,6 +120,8 @@ const CAMERA_SEC_DEFAULT = 0.9
  */
 const EDGE_BAR_MIN = 68
 const EDGE_BAR_MAX = 112
+/** 長押しでページを送っている間の描く細かさ（CSS の 1px あたりの画素数）。どのスライドか見分けられる程度で、速く描ける */
+const FLIP_RENDER_SCALE = 0.5
 
 /** 範囲 b がよく見える位置。x, y はページの大きさに対する移動量で、ページの外が見えないように抑える */
 function cameraFor(b: Box): Camera {
@@ -377,19 +380,32 @@ export default function App() {
     else setStatus({ kind: 'error', message: '保存した PDF を開けませんでした。もう一度ファイルを選んでください。' })
   }
 
-  // ページを取り出す
+  /**
+   * ◀▶ の長押しでページを速く送っている間。ふつうに描くと、描き終わる前に次のページになって取り消され、絵が止まって見える。
+   * そこで、粗く描き、描きかけは取り消さずに描き終えてから、その時点のページを描く
+   */
+  const [flipping, setFlipping] = useState(false)
+  const flipPaintRef = useRef<{ task: ReturnType<typeof paintPage> | null; next: (() => void) | null }>({ task: null, next: null })
+
+  // ページを取り出す。取り出し終わる前に別のページに移っても、それより後に頼んだページがまだ出ていなければ出す
+  // （長押しで速く送っていると、毎回捨てていては一度も絵が変わらない）。後に頼んだページが出たら、前のものは捨てる
+  const pageRequestRef = useRef({ asked: 0, shown: 0 })
   useEffect(() => {
     if (!doc) return
+    const req = pageRequestRef.current
+    const seq = ++req.asked
     let alive = true
     void getPage(doc, pageNumber).then((p) => {
-      if (!alive) return
-      prefetchText(p)
+      if (seq <= req.shown || (!alive && !flipping)) return
+      req.shown = seq
+      // 長押しでページを送っている間は、通り過ぎるページの文字を読み込まない（描くのが遅くなる）。止まったページで読み込む
+      if (!flipping) prefetchText(p)
       setPage(p)
     })
     return () => {
       alive = false
     }
-  }, [doc, pageNumber])
+  }, [doc, pageNumber, flipping])
 
   // ページを描く。100% のときはページ全体が表示領域にちょうど収まる大きさ。画素数は画面の解像度に合わせる
   const aspect = page ? pageAspect(page) : 1.414
@@ -408,12 +424,35 @@ export default function App() {
   useEffect(() => {
     const canvas = canvasRef.current
     if (!page || !canvas || viewerWidth === 0) return
+    const flip = flipPaintRef.current
+    if (flipping) {
+      const run = () => {
+        const task = paintPage(page, canvas, cssWidth * FLIP_RENDER_SCALE)
+        flip.task = task
+        void task.promise
+          .catch(() => undefined)
+          .then(() => {
+            if (flip.task !== task) return
+            flip.task = null
+            const next = flip.next
+            flip.next = null
+            next?.()
+          })
+      }
+      if (flip.task) flip.next = run
+      else run()
+      return
+    }
+    // 長押しをやめたら、粗い絵の描きかけは捨てて、止まったページを細かく描く
+    flip.next = null
+    flip.task?.cancel()
+    flip.task = null
     const task = paintPage(page, canvas, cssWidth * (window.devicePixelRatio || 1) * renderScale)
     task.promise.catch((e: unknown) => {
       if (!isCancelled(e)) setStatus({ kind: 'error', message: 'ページを表示できませんでした。' })
     })
     return () => task.cancel()
-  }, [page, cssWidth, viewerWidth, renderScale])
+  }, [page, cssWidth, viewerWidth, renderScale, flipping])
 
   const stop = useCallback(() => {
     abortRef.current?.abort()
@@ -1017,6 +1056,18 @@ export default function App() {
 
   const busy = status.kind === 'reading' || status.kind === 'speaking'
 
+  // ◀▶ は長押しで速くページを送る（Mac のキーリピートと同じことを iPad でもできるように）
+  const hold = useHoldRepeat(setFlipping)
+  const pageStepper = (dir: 1 | -1) => () => {
+    let n = pageNumber
+    return () => {
+      if (n + dir < 1 || n + dir > numPages) return false
+      n += dir
+      goTo(n)
+      return true
+    }
+  }
+
   /** 下の帯の右端。全画面とメニューを開いたときで、同じ場所・同じ大きさのまま文字だけ変わる */
   const menuButton = (
     <button type="button" className="btn menu-toggle" aria-expanded={!chromeHidden} onClick={() => setChromeHidden((h) => !h)}>
@@ -1334,13 +1385,13 @@ export default function App() {
               </button>
             </div>
             <div className="edge-group">
-              <button type="button" className="btn" aria-label="前のページ" onClick={() => goTo(pageNumber - 1)} disabled={pageNumber <= 1}>
+              <button type="button" className="btn page-step" aria-label="前のページ" {...hold(pageStepper(-1))} disabled={pageNumber <= 1}>
                 ◀
               </button>
               <span className="page-count" aria-live="polite">
                 {pageNumber}/{numPages}
               </span>
-              <button type="button" className="btn" aria-label="次のページ" onClick={() => goTo(pageNumber + 1)} disabled={pageNumber >= numPages}>
+              <button type="button" className="btn page-step" aria-label="次のページ" {...hold(pageStepper(1))} disabled={pageNumber >= numPages}>
                 ▶
               </button>
               {menuButton}

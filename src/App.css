@@ -33,6 +33,10 @@
   /* 押しやすさには高さが効くので、帯が高くなったらボタンは高くし、文字は横幅に収まる程度に少しだけ大きくする */
   /* 横幅でも抑える（iPad mini の横向き 1133px でも 1 行に収まるように） */
   font-size: clamp(22px, min(calc(var(--bar-h) * 0.24), 2.1vw), 26px);
+  /* iPad でボタンを長押ししたとき、文字（◀▶ やページ番号）が青く選択されたり、拡大鏡やメニューが出たりしないようにする */
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .edge-group {
@@ -50,6 +54,11 @@
   font-size: inherit;
   white-space: nowrap;
   border-radius: calc(var(--bar-h) * 0.16);
+}
+
+/* ◀▶ は長押しでページを送るので、長押ししても画面がスクロールしたり拡大したりしないようにする */
+.edge-bar .btn.page-step {
+  touch-action: none;
 }
 
 .edge-bar .page-count {
