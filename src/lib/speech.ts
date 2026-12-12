@@ -1,18 +1,24 @@
 /**
- * 読み上げ。2種類の声を切り替えられる。
+ * 読み上げ。4種類の声を切り替えられる。
  * - browser: ブラウザ内蔵の音声合成（Web Speech API）。待ち時間がほぼない
  * - voicevox: API サーバー経由の VOICEVOX。日本語が自然だが、1文ごとに合成の待ちがある
+ * - aivis: API サーバー経由の AivisSpeech。VOICEVOX と同じ形の API で、抑揚がより自然。合成の待ちは VOICEVOX と同じくらい
  * - azure: API サーバー経由の Azure AI Speech。日本語が自然で、合成も速い（1文 0.3 秒ほど）
  */
 import { apiFetch } from './apiFetch'
 
 
-export type VoiceEngine = 'browser' | 'voicevox' | 'azure'
+export type VoiceEngine = 'browser' | 'voicevox' | 'aivis' | 'azure'
+
+/** 手元の PC で動かすエンジン（VOICEVOX と、同じ形の API を持つ AivisSpeech） */
+export type LocalEngine = 'voicevox' | 'aivis'
+
+export const ENGINE_NAMES: Record<LocalEngine, string> = { voicevox: 'VOICEVOX', aivis: 'AivisSpeech' }
 
 export type SpeakOptions = {
   engine: VoiceEngine
   rate: number
-  /** VOICEVOX のスタイル ID */
+  /** VOICEVOX・AivisSpeech のスタイル ID（選んでいるエンジンのもの） */
   speaker: number
   /** Azure の声（例: ja-JP-NanamiNeural） */
   azureVoice: string
@@ -197,8 +203,8 @@ function startsOf(text: string, parts: string[]): number[] {
 
 export function speak(text: string, opts: SpeakOptions) {
   stopSpeech()
-  // Azure は文全体でも速く合成できるので、VOICEVOX のように細かく切らず1文ずつにする（抑揚が自然になる）
-  const parts = splitText(text, opts.engine === 'voicevox')
+  // Azure は文全体でも速く合成できるので、VOICEVOX・AivisSpeech のように細かく切らず1文ずつにする（抑揚が自然になる）
+  const parts = splitText(text, opts.engine === 'voicevox' || opts.engine === 'aivis')
   if (parts.length === 0) {
     opts.onEnd()
     return
@@ -240,7 +246,7 @@ const audioCache = new Map<string, Promise<AudioBuffer>>()
 /** 同じ文はもう一度合成しない（「もう一度」ボタンや、同じ場所を押し直したとき用） */
 function synthesizeCached(text: string, opts: SpeakOptions, signal: AbortSignal): Promise<AudioBuffer> {
   const azure = opts.engine === 'azure'
-  const voice = azure ? { engine: 'azure', voice: opts.azureVoice } : { engine: 'voicevox', speaker: opts.speaker }
+  const voice = azure ? { engine: 'azure', voice: opts.azureVoice } : { engine: opts.engine, speaker: opts.speaker }
   const rate = opts.rate
   const key = `${JSON.stringify(voice)}|${rate}|${text}`
   const hit = audioCache.get(key)
@@ -254,7 +260,7 @@ function synthesizeCached(text: string, opts: SpeakOptions, signal: AbortSignal)
     .then(async (res) => {
       if (!res.ok) {
         const data = (await res.json().catch(() => ({}))) as { error?: string }
-        throw new Error(data.error ?? (azure ? 'Azure' : 'VOICEVOX') + ' で音声を作れませんでした。')
+        throw new Error(data.error ?? (azure ? 'Azure' : ENGINE_NAMES[opts.engine as LocalEngine]) + ' で音声を作れませんでした。')
       }
       return getAudioContext().decodeAudioData(await res.arrayBuffer())
     })
@@ -307,7 +313,7 @@ function play(buffer: AudioBuffer, from: number, to: number): Promise<void> {
   })
 }
 
-/** VOICEVOX・Azure: サーバーで合成した音声を順に鳴らす */
+/** VOICEVOX・AivisSpeech・Azure: サーバーで合成した音声を順に鳴らす */
 async function speakBuffered(parts: string[], starts: number[], opts: SpeakOptions, mySession: number) {
   // 今読んでいる文の再生中に、次の文を先に合成しておく
   const pending: (Promise<AudioBuffer> | undefined)[] = []
@@ -321,7 +327,7 @@ async function speakBuffered(parts: string[], starts: number[], opts: SpeakOptio
       if (i + 1 < parts.length) get(i + 1).catch(() => undefined)
     } catch (e) {
       if (mySession !== session) return
-      // VOICEVOX・Azure が使えないときは、残りをブラウザの声で読む
+      // VOICEVOX・AivisSpeech・Azure が使えないときは、残りをブラウザの声で読む
       opts.onFallback?.(e instanceof Error ? e.message : '音声を作れません。')
       speakBrowser(parts.slice(i), starts.slice(i), { ...opts, onStart: i === 0 ? opts.onStart : undefined })
       return
@@ -360,9 +366,9 @@ export async function fetchAzureVoices(): Promise<AzureVoice[]> {
 
 export type VoicevoxStyle = { id: number; speaker: string; style: string }
 
-export async function fetchVoicevoxStyles(): Promise<VoicevoxStyle[]> {
-  const res = await apiFetch('/api/tts/speakers')
+export async function fetchVoicevoxStyles(engine: LocalEngine = 'voicevox'): Promise<VoicevoxStyle[]> {
+  const res = await apiFetch(`/api/tts/speakers?engine=${engine}`)
   const data = (await res.json().catch(() => ({}))) as { styles?: VoicevoxStyle[]; error?: string }
-  if (!res.ok || !data.styles) throw new Error(data.error ?? 'VOICEVOX の話者一覧を取れませんでした。')
+  if (!res.ok || !data.styles) throw new Error(data.error ?? `${ENGINE_NAMES[engine]} の話者一覧を取れませんでした。`)
   return data.styles
 }

@@ -1,6 +1,6 @@
 /**
  * 開発用: 手元の Node で API サーバーを動かす（npm run dev）。
- * 公開用の Cloudflare Workers では worker.ts を使う。VOICEVOX と声の聞き比べは手元でだけ使える。
+ * 公開用の Cloudflare Workers では worker.ts を使う。VOICEVOX・AivisSpeech と声の聞き比べは手元でだけ使える。
  */
 import { serve } from '@hono/node-server'
 import { config } from 'dotenv'

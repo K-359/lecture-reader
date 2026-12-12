@@ -14,6 +14,7 @@ import {
 } from './lib/library'
 import { getPage, isCancelled, openPdf, pageAspect, paintPage, type PDFDocumentProxy, type PDFPageProxy } from './lib/pdf'
 import {
+  ENGINE_NAMES,
   fetchAzureVoices,
   fetchVoicevoxStyles,
   speak,
@@ -21,6 +22,7 @@ import {
   stopSpeech,
   unlockSpeech,
   type AzureVoice,
+  type LocalEngine,
   type VoiceEngine,
   type VoicevoxStyle,
 } from './lib/speech'
@@ -190,8 +192,10 @@ function pinchTarget(p: Pinch, s: number): { left: number; top: number; width: n
 }
 const RATE_MIN = 0.6
 const RATE_MAX = 2
-/** VOICEVOX は手元の PC で動かすものなので、開発中（npm run dev）だけ選べるようにする */
-const VOICEVOX_AVAILABLE = import.meta.env.DEV
+/** VOICEVOX・AivisSpeech は手元の PC で動かすものなので、開発中（npm run dev）だけ選べるようにする */
+const LOCAL_ENGINES_AVAILABLE = import.meta.env.DEV
+
+const isLocalEngine = (engine: VoiceEngine): engine is LocalEngine => engine === 'voicevox' || engine === 'aivis'
 
 function loadNumber(key: string, fallback: number) {
   const v = Number(localStorage.getItem(key))
@@ -216,13 +220,19 @@ export default function App() {
   const [voiceMs, setVoiceMs] = useState<number | null>(null)
   const [engine, setEngine] = useState<VoiceEngine>(() => {
     const saved = localStorage.getItem('engine')
-    if (saved === 'voicevox' && VOICEVOX_AVAILABLE) return saved
+    if ((saved === 'voicevox' || saved === 'aivis') && LOCAL_ENGINES_AVAILABLE) return saved
     return saved === 'browser' ? saved : 'azure'
   })
   const [azureVoice, setAzureVoice] = useState(() => localStorage.getItem('azureVoice') ?? 'ja-JP-NanamiNeural')
   const [azureVoices, setAzureVoices] = useState<AzureVoice[]>([])
+  // 話者（スタイル）の番号は VOICEVOX と AivisSpeech で別々に覚える（番号の振り方が違う）
   const [speaker, setSpeaker] = useState(() => loadNumber('speaker', 2))
-  const [styles, setStyles] = useState<VoicevoxStyle[]>([])
+  const [aivisSpeaker, setAivisSpeaker] = useState(() => loadNumber('aivisSpeaker', 0))
+  const [fetchedStyles, setFetchedStyles] = useState<{ engine: LocalEngine; list: VoicevoxStyle[] } | null>(null)
+  /** 選んでいるエンジンの話者一覧（エンジンを切り替えた直後は、新しい一覧が届くまで空） */
+  const styles = fetchedStyles && fetchedStyles.engine === engine ? fetchedStyles.list : []
+  const currentSpeaker = engine === 'aivis' ? aivisSpeaker : speaker
+  const setCurrentSpeaker = engine === 'aivis' ? setAivisSpeaker : setSpeaker
   const [voiceNotice, setVoiceNotice] = useState('')
   const [highlights, setHighlights] = useState<Box[]>([])
   /** 今まさに読んでいる行や図の部品。highlights の中でここだけ強く光らせる */
@@ -277,6 +287,7 @@ export default function App() {
   useEffect(() => localStorage.setItem('zoomOutSec', String(zoomOutSec)), [zoomOutSec])
   useEffect(() => localStorage.setItem('engine', engine), [engine])
   useEffect(() => localStorage.setItem('speaker', String(speaker)), [speaker])
+  useEffect(() => localStorage.setItem('aivisSpeaker', String(aivisSpeaker)), [aivisSpeaker])
   useEffect(() => localStorage.setItem('azureVoice', azureVoice), [azureVoice])
 
   // Azure を選んだら声の一覧を取る
@@ -295,14 +306,16 @@ export default function App() {
     }
   }, [engine])
 
-  // VOICEVOX を選んだら話者の一覧を取る
+  // VOICEVOX・AivisSpeech を選んだら話者の一覧を取る。覚えていた話者が一覧になければ、先頭の話者にする
   useEffect(() => {
-    if (engine !== 'voicevox') return
+    if (!isLocalEngine(engine)) return
     let alive = true
-    fetchVoicevoxStyles()
+    fetchVoicevoxStyles(engine)
       .then((list) => {
         if (!alive) return
-        setStyles(list)
+        setFetchedStyles({ engine, list })
+        const setter = engine === 'aivis' ? setAivisSpeaker : setSpeaker
+        setter((id) => (list.length === 0 || list.some((st) => st.id === id) ? id : list[0].id))
         setVoiceNotice('')
       })
       .catch((e: unknown) => alive && setVoiceNotice(e instanceof Error ? e.message : String(e)))
@@ -486,7 +499,7 @@ export default function App() {
       speak(joined, {
         engine,
         rate,
-        speaker,
+        speaker: currentSpeaker,
         azureVoice,
         marks: starts,
         onStart: () => setVoiceMs(performance.now() - startedAt),
@@ -502,7 +515,7 @@ export default function App() {
         onFallback: (message) => setVoiceNotice(`${message}（ブラウザの声で読みます）`),
       })
     },
-    [engine, rate, speaker, azureVoice],
+    [engine, rate, currentSpeaker, azureVoice],
   )
 
   const say = useCallback(
@@ -1191,22 +1204,24 @@ export default function App() {
                 ))}
               </select>
             )}
-            {VOICEVOX_AVAILABLE && (
-              <button
-                type="button"
-                className={`btn toggle ${engine === 'voicevox' ? 'on' : ''}`}
-                aria-pressed={engine === 'voicevox'}
-                onClick={() => setEngine('voicevox')}
-              >
-                VOICEVOX
-              </button>
-            )}
-            {engine === 'voicevox' && styles.length > 0 && (
+            {LOCAL_ENGINES_AVAILABLE &&
+              (['voicevox', 'aivis'] as const).map((local) => (
+                <button
+                  key={local}
+                  type="button"
+                  className={`btn toggle ${engine === local ? 'on' : ''}`}
+                  aria-pressed={engine === local}
+                  onClick={() => setEngine(local)}
+                >
+                  {ENGINE_NAMES[local]}
+                </button>
+              ))}
+            {isLocalEngine(engine) && styles.length > 0 && (
               <select
                 className="select"
-                aria-label="VOICEVOX の話者"
-                value={speaker}
-                onChange={(e) => setSpeaker(Number(e.target.value))}
+                aria-label={`${ENGINE_NAMES[engine]} の話者`}
+                value={currentSpeaker}
+                onChange={(e) => setCurrentSpeaker(Number(e.target.value))}
               >
                 {styles.map((st) => (
                   <option key={st.id} value={st.id}>
@@ -1347,9 +1362,9 @@ export default function App() {
             {!speechSupported && <span className="badge error">このブラウザは読み上げに対応していません</span>}
           </div>
           <p className="reader-text">{text || '読み取った文字がここに大きく表示されます。'}</p>
-          {engine === 'voicevox' && styles.length > 0 && (
+          {isLocalEngine(engine) && styles.length > 0 && (
             <p className="credit">
-              音声：VOICEVOX:{styles.find((st) => st.id === speaker)?.speaker ?? ''}
+              音声：{ENGINE_NAMES[engine]}:{styles.find((st) => st.id === currentSpeaker)?.speaker ?? ''}
             </p>
           )}
         </footer>

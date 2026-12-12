@@ -17,7 +17,7 @@ import {
   type ReadUnit,
 } from './prompt.ts'
 import { AzureUnavailableError, listAzureVoices, synthesizeAzure } from './azure.ts'
-import { listStyles, synthesize, VoicevoxUnavailableError } from './voicevox.ts'
+import { engineName, listStyles, synthesize, VoicevoxUnavailableError, type LocalEngine } from './voicevox.ts'
 
 // 読み取りは書き起こしだけなので、速さを優先して Haiku の思考なしを既定にする
 const model = () => process.env.READER_MODEL ?? 'claude-haiku-5-5'
@@ -59,15 +59,17 @@ function isReadRequest(body: unknown): body is ReadRequest {
 
 app.get('/api/health', (c) => c.json({ ok: true, model: model() }))
 
-// ---------- VOICEVOX ----------
+// ---------- VOICEVOX・AivisSpeech ----------
 
+/** ?engine=aivis なら AivisSpeech、それ以外は VOICEVOX の話者一覧 */
 app.get('/api/tts/speakers', async (c) => {
+  const engine: LocalEngine = c.req.query('engine') === 'aivis' ? 'aivis' : 'voicevox'
   try {
-    return c.json({ styles: await listStyles() })
+    return c.json({ styles: await listStyles(engine) })
   } catch (error) {
     if (error instanceof VoicevoxUnavailableError) return c.json({ error: error.message }, 503)
-    console.error('[tts] 話者一覧の取得に失敗:', error)
-    return c.json({ error: 'VOICEVOX の話者一覧を取れませんでした。' }, 502)
+    console.error(`[tts] ${engine} の話者一覧の取得に失敗:`, error)
+    return c.json({ error: `${engineName(engine)} の話者一覧を取れませんでした。` }, 502)
   }
 })
 
@@ -82,7 +84,7 @@ app.get('/api/tts/azure/voices', async (c) => {
 })
 
 /**
- * 文章を音声にする。engine: voicevox（speaker でスタイルを指定、WAV を返す）または azure（voice で声を指定、MP3 を返す）
+ * 文章を音声にする。engine: voicevox・aivis（speaker でスタイルを指定、WAV を返す）または azure（voice で声を指定、MP3 を返す）
  */
 app.post('/api/tts', async (c) => {
   const body = (await c.req.json().catch(() => null)) as {
@@ -92,7 +94,7 @@ app.post('/api/tts', async (c) => {
     voice?: unknown
     speed?: unknown
   } | null
-  const engine = body?.engine === 'azure' ? 'azure' : 'voicevox'
+  const engine = body?.engine === 'azure' ? 'azure' : body?.engine === 'aivis' ? 'aivis' : 'voicevox'
   const text = typeof body?.text === 'string' ? body.text.trim() : ''
   const speed = typeof body?.speed === 'number' ? Math.min(2, Math.max(0.5, body.speed)) : 1
   const speaker = typeof body?.speaker === 'number' ? body.speaker : NaN
@@ -109,8 +111,8 @@ app.post('/api/tts', async (c) => {
       console.log(`[tts] azure ${Date.now() - startedAt}ms (first ${out.firstByteMs}ms) ${text.length}文字`)
       return c.body(out.audio, 200, { 'Content-Type': 'audio/mpeg' })
     }
-    const wav = await synthesize(text, speaker, speed, signal)
-    console.log(`[tts] voicevox ${Date.now() - startedAt}ms ${text.length}文字`)
+    const wav = await synthesize(text, speaker, speed, signal, engine)
+    console.log(`[tts] ${engine} ${Date.now() - startedAt}ms ${text.length}文字`)
     return c.body(wav, 200, { 'Content-Type': 'audio/wav' })
   } catch (error) {
     if (signal.aborted) return c.body(null, 204) // ブラウザ側が止めたので返す中身はない
@@ -118,7 +120,7 @@ app.post('/api/tts', async (c) => {
       return c.json({ error: error.message }, 503)
     }
     console.error(`[tts] ${engine} の音声の合成に失敗:`, error)
-    return c.json({ error: engine === 'azure' ? 'Azure で音声を作れませんでした。' : 'VOICEVOX で音声を作れませんでした。' }, 502)
+    return c.json({ error: `${engine === 'azure' ? 'Azure' : engineName(engine)} で音声を作れませんでした。` }, 502)
   }
 })
 

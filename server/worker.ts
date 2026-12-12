@@ -2,7 +2,7 @@
  * 公開用: Cloudflare Workers の入口（npm run deploy）。
  *
  * 画面（dist/ の HTML・JS など）は Cloudflare が静的ファイルとしてそのまま配り、/api/ だけがここに来る（wrangler.jsonc）。
- * VOICEVOX は手元の PC でしか動かないので、公開版では使えない（呼ばれても「つながりません」を返す）。
+ * VOICEVOX・AivisSpeech は手元の PC でしか動かないので、公開版では使えない（呼ばれても「つながりません」を返す）。
  *
  * 利用者を絞るのは Cloudflare Access（ダッシュボードで設定する）。Access を通ったリクエストには、
  * ログインした証明（Cf-Access-Jwt-Assertion ヘッダーの JWT）が付いてくる。ここでその署名・発行元・宛先を確かめ、

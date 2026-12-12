@@ -53,7 +53,9 @@ OS の「視差効果を減らす」がオンのとき（既定でオフにな�
 - **標準の声**：ブラウザの音声合成（Web Speech API）。待ち時間がほぼない
 - **VOICEVOX**：日本語が自然。API サーバー経由で PC の VOICEVOX エンジンにつなぐので、タブレットからも使える。
   文を短く区切り、読んでいる間に次の文を合成しておくことで待ちを減らしている。
-  Azure や VOICEVOX につながらないときは、自動で標準の声に切り替える
+- **AivisSpeech**：VOICEVOX と同じ形の API を持つ手元のエンジンで、抑揚がより自然。つなぎ方と文の区切り方は VOICEVOX と同じ。
+  話者（スタイル）は VOICEVOX とは別に覚える。
+  Azure・VOICEVOX・AivisSpeech につながらないときは、自動で標準の声に切り替える
 
 ### 図の説明
 
@@ -86,6 +88,8 @@ npm run dev
 
 VOICEVOX の声を使うときは、先に [VOICEVOX](https://voicevox.hiroshiba.jp/) を起動しておきます（エンジンが `localhost:50021` で動く）。
 使うキャラクターの利用規約に従い、画面下に「音声：VOICEVOX:キャラクター名」と表示しています。
+AivisSpeech の声を使うときは、先に [AivisSpeech](https://aivis-project.com/) を起動しておきます（エンジンが `localhost:10101` で動く）。
+標準の話者モデル（ACML 1.0）ではクレジット表記は任意ですが、VOICEVOX にそろえて「音声：AivisSpeech:話者名」と表示しています。
 
 - PC: http://localhost:5175
 - タブレット（同じ Wi-Fi）: ターミナルに出る `Network:` の URL
@@ -165,7 +169,7 @@ Cloudflare Access のログイン（7 日間）が切れると、画面の上に
 利用者は Cloudflare Access で絞ります。Access を通っていないリクエストは API が断るので（403）、
 Access の設定が済むまでは公開しても API のキーは使われません。
 
-公開版では VOICEVOX（手元の PC で動かすもの）と声の聞き比べは使えません。声は Azure と標準の声だけです。
+公開版では VOICEVOX・AivisSpeech（手元の PC で動かすもの）と声の聞き比べは使えません。声は Azure と標準の声だけです。
 
 1. Cloudflare のアカウントを作る（無料）
 2. Cloudflare にログインする（ブラウザが開く）
@@ -227,7 +231,7 @@ Access の設定が済むまでは公開しても API のキーは使われま�
   - `node.ts` 開発用の入口（`npm run dev`。VOICEVOX と声の聞き比べも使える）
   - `worker.ts` 公開用の入口（Cloudflare Workers。Access を通ったリクエストだけ受ける）
   - `prompt.ts` 読み取り・図の説明の指示文
-  - `voicevox.ts` VOICEVOX への中継
+  - `voicevox.ts` VOICEVOX・AivisSpeech への中継（同じ形の API なので同じ処理で扱う）
   - `azure.ts` Azure の音声合成への中継
   - `compareTts.ts` 声の聞き比べ用（VOICEVOX・Google・Azure）
 - `wrangler.jsonc` … Cloudflare Workers の設定
@@ -243,5 +247,6 @@ Access の設定が済むまでは公開しても API のキーは使われま�
 | `READER_THINKING` | `off` | 思考の有無。思考を切れないモデル（`claude-opus-5-5` など）では `on` にする |
 | `API_PORT` | `8787` | API サーバーのポート |
 | `VOICEVOX_URL` | `http://127.0.0.1:50021` | VOICEVOX エンジンの URL |
+| `AIVIS_URL` | `http://127.0.0.1:10101` | AivisSpeech エンジンの URL |
 | `GOOGLE_TTS_API_KEY` | — | 声の聞き比べ用。Google Cloud の API キー |
 | `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` | — | Azure の声（既定の声）と声の聞き比べ用。Speech リソースのキーとリージョン |
