@@ -17,6 +17,7 @@ import {
   ENGINE_NAMES,
   fetchAzureVoices,
   fetchVoicevoxStyles,
+  prefetchSpeech,
   speak,
   speechSupported,
   stopSpeech,
@@ -52,6 +53,27 @@ type Figure = {
 
 /** 読み上げる文の一部と、読んでいる間に光らせる範囲 */
 type Segment = { text: string; box: Box | null }
+
+/** 部分ごとに読み方に直してからつなぐ。つないだ文字列の何文字目からがどの部分かも返す */
+function joinSegments(segments: Segment[]) {
+  const parts = segments.map((seg) => ({ ...seg, text: toSpeakable(seg.text) })).filter((seg) => seg.text)
+  let joined = ''
+  const starts: number[] = []
+  for (const part of parts) {
+    // 英数字どうしがくっつかないように、間に空白を入れる（日本語の間には入れない）
+    if (/[A-Za-z0-9]$/.test(joined) && /^[A-Za-z0-9]/.test(part.text)) joined += ' '
+    starts.push(joined.length)
+    joined += part.text
+  }
+  return { parts, joined, starts }
+}
+
+/** 文字のまとまりを読むときの部分（1行ずつ。読んでいる行を光らせる） */
+function hitSegments(hit: TextHit, prefix = ''): Segment[] {
+  const segments: Segment[] = hit.lines.map((line, i) => ({ text: line, box: hit.boxes[i] ?? null }))
+  if (prefix) segments.unshift({ text: prefix, box: null })
+  return segments
+}
 
 /** これより動かしたらクリックではなく範囲選択とみなす（CSS ピクセル） */
 const DRAG_THRESHOLD = 10
@@ -105,8 +127,18 @@ function findSaved(saved: Explanation[], target: ExplainTarget): Explanation | u
  */
 type Camera = { scale: number; x: number; y: number }
 const CAMERA_HOME: Camera = { scale: 1, x: 0, y: 0 }
-/** 拡大の上限（1.3 倍） */
-const CAMERA_MAX = 1.3
+/**
+ * 寄るときの拡大の上限。大きく寄るほど見やすいが、酔いやすい人もいるので、つまみで変えられるようにする
+ * （見え方・酔いやすさは人によって違う）。既定は控えめの 1.3 倍
+ */
+const CAMERA_MAX_DEFAULT = 1.3
+const CAMERA_MAX_MIN = 1.1
+const CAMERA_MAX_LIMIT = 3
+/**
+ * 寄ってもぼやけないよう細かく描くときの、canvas の画素数の上限。
+ * iPad の Safari は 1 枚の canvas が約 1677 万画素を超えると描けないので、余裕を見て抑える（寄りすぎると少しぼやける）
+ */
+const MAX_CANVAS_PIXELS = 12_000_000
 /** 読んでいる範囲が、枠のこの割合を占めるくらいまで寄る */
 const CAMERA_FILL = 0.85
 /** 範囲が枠の縁からこれより内側に見えていれば、カメラは動かさない */
@@ -126,9 +158,9 @@ const EDGE_BAR_MAX = 112
 const FLIP_RENDER_SCALE = 0.5
 
 /** 範囲 b がよく見える位置。x, y はページの大きさに対する移動量で、ページの外が見えないように抑える */
-function cameraFor(b: Box): Camera {
+function cameraFor(b: Box, max: number): Camera {
   const fit = Math.min(CAMERA_FILL / (b.right - b.left), CAMERA_FILL / (b.bottom - b.top))
-  const scale = Math.min(CAMERA_MAX, Math.max(1, fit))
+  const scale = Math.min(max, Math.max(1, fit))
   const clamp = (v: number) => Math.min(0, Math.max(1 - scale, v))
   return { scale, x: clamp(0.5 - (scale * (b.left + b.right)) / 2), y: clamp(0.5 - (scale * (b.top + b.bottom)) / 2) }
 }
@@ -212,6 +244,12 @@ export default function App() {
   /** 読む所へ寄る（次の行へ動く）のにかける秒数と、引きに戻るのにかける秒数 */
   const [zoomInSec, setZoomInSec] = useState(() => loadNumber('zoomInSec', CAMERA_SEC_DEFAULT))
   const [zoomOutSec, setZoomOutSec] = useState(() => loadNumber('zoomOutSec', CAMERA_SEC_DEFAULT))
+  /** 読む所へ寄るときの拡大の上限 */
+  const [cameraMax, setCameraMax] = useState(() =>
+    Math.min(CAMERA_MAX_LIMIT, Math.max(CAMERA_MAX_MIN, loadNumber('cameraMax', CAMERA_MAX_DEFAULT))),
+  )
+  /** ページを通して読む：1つ読み終えたら、止めるかページの終わりまで、同じページの次のまとまりを続けて読む */
+  const [autoRead, setAutoRead] = useState(() => localStorage.getItem('autoRead') === 'on')
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   const [text, setText] = useState('')
   /** saved: 端末に覚えてあった図の説明を使った */
@@ -277,6 +315,12 @@ export default function App() {
   const cursorRef = useRef<{ pageNumber: number; index: number } | null>(null)
   /** ↓↑を続けて押したとき、前の押下の位置が決まってから次を決める */
   const navRef = useRef<Promise<void>>(Promise.resolve())
+  /** 読み上げを始めるたび・止めるたびに増やす。古い読み上げの「読み終わった」を見分ける */
+  const speakGenRef = useRef(0)
+  const autoReadRef = useRef(autoRead)
+  useEffect(() => {
+    autoReadRef.current = autoRead
+  }, [autoRead])
   const pageNumberRef = useRef(pageNumber)
   useEffect(() => {
     pageNumberRef.current = pageNumber
@@ -285,6 +329,8 @@ export default function App() {
   useEffect(() => localStorage.setItem('rate', String(rate)), [rate])
   useEffect(() => localStorage.setItem('zoomInSec', String(zoomInSec)), [zoomInSec])
   useEffect(() => localStorage.setItem('zoomOutSec', String(zoomOutSec)), [zoomOutSec])
+  useEffect(() => localStorage.setItem('cameraMax', String(cameraMax)), [cameraMax])
+  useEffect(() => localStorage.setItem('autoRead', autoRead ? 'on' : 'off'), [autoRead])
   useEffect(() => localStorage.setItem('engine', engine), [engine])
   useEffect(() => localStorage.setItem('speaker', String(speaker)), [speaker])
   useEffect(() => localStorage.setItem('aivisSpeaker', String(aivisSpeaker)), [aivisSpeaker])
@@ -433,7 +479,10 @@ export default function App() {
   const viewerWidth = viewerSize.width
   /** カメラで寄るときは、拡大してもぼやけないよう、そのぶん細かく描いておく */
   const cameraOn = autoZoom && pageFits
-  const renderScale = cameraOn ? CAMERA_MAX : 1
+  const dpr = window.devicePixelRatio || 1
+  const renderScale = cameraOn
+    ? Math.max(1, Math.min(cameraMax, Math.sqrt(MAX_CANVAS_PIXELS / (cssWidth * dpr * cssHeight * dpr))))
+    : 1
   useEffect(() => {
     const canvas = canvasRef.current
     if (!page || !canvas || viewerWidth === 0) return
@@ -460,14 +509,15 @@ export default function App() {
     flip.next = null
     flip.task?.cancel()
     flip.task = null
-    const task = paintPage(page, canvas, cssWidth * (window.devicePixelRatio || 1) * renderScale)
+    const task = paintPage(page, canvas, cssWidth * dpr * renderScale)
     task.promise.catch((e: unknown) => {
       if (!isCancelled(e)) setStatus({ kind: 'error', message: 'ページを表示できませんでした。' })
     })
     return () => task.cancel()
-  }, [page, cssWidth, viewerWidth, renderScale, flipping])
+  }, [page, cssWidth, viewerWidth, renderScale, dpr, flipping])
 
   const stop = useCallback(() => {
+    speakGenRef.current++
     abortRef.current?.abort()
     stopSpeech()
     setFocus(null)
@@ -480,16 +530,14 @@ export default function App() {
    * 読み上げ側が「今ここを読み始めた」と知らせてきたら、その位置を含む部分を光らせる
    */
   const sayParts = useCallback(
-    (segments: Segment[], startedAt = performance.now()) => {
-      const parts = segments.map((seg) => ({ ...seg, text: toSpeakable(seg.text) })).filter((seg) => seg.text)
-      let joined = ''
-      const starts: number[] = []
-      for (const part of parts) {
-        // 英数字どうしがくっつかないように、間に空白を入れる（日本語の間には入れない）
-        if (/[A-Za-z0-9]$/.test(joined) && /^[A-Za-z0-9]/.test(part.text)) joined += ' '
-        starts.push(joined.length)
-        joined += part.text
-      }
+    (
+      segments: Segment[],
+      startedAt = performance.now(),
+      /** 止められずに最後まで読み終えたときにすること（ページを通して読むときに、次のまとまりへ進む） */
+      then?: () => void,
+    ) => {
+      const { parts, joined, starts } = joinSegments(segments)
+      const gen = ++speakGenRef.current
       setStatus({ kind: 'speaking' })
       setVoiceMs(null)
       setVoiceNotice('')
@@ -509,7 +557,11 @@ export default function App() {
           setFocus(parts[i]?.box ?? null)
         },
         onEnd: () => {
+          // 止めたり、ほかの読み上げに切り替えたりしたあとに届いた「終わった」は無視する
+          if (gen !== speakGenRef.current) return
           setFocus(null)
+          // 続けて次を読むときは、then() が先に「読み取り中」にするので、引きに戻らずに次の場所を待つ
+          then?.()
           setStatus((s) => (s.kind === 'speaking' ? { kind: 'idle' } : s))
         },
         onFallback: (message) => setVoiceNotice(`${message}（ブラウザの声で読みます）`),
@@ -523,9 +575,28 @@ export default function App() {
     [sayParts],
   )
 
+  /** 次に読む部分の声を先に作っておく（ページを通して読むとき、まとまりの間を空けないため） */
+  const prepareParts = useCallback(
+    (segments: Segment[]) => prefetchSpeech(joinSegments(segments).joined, { engine, rate, speaker: currentSpeaker, azureVoice }),
+    [engine, rate, currentSpeaker, azureVoice],
+  )
+
+  /**
+   * 1つ読み終えたあと、「ページを通して読む」なら同じページの次のまとまりへ進む。
+   * ページをめくったあとや、順に読む場所が決まっていないときは進まない
+   */
+  const readOn = () => {
+    if (!autoReadRef.current) return
+    const cur = cursorRef.current
+    if (!cur || cur.pageNumber !== pageNumberRef.current) return
+    setStatus({ kind: 'reading' })
+    stepRef.current(1, true)
+  }
+
   /** 前の読み取りと読み上げを止めて、新しい読み取りを始める */
   const begin = () => {
     unlockSpeech()
+    speakGenRef.current++
     abortRef.current?.abort()
     stopSpeech()
     const controller = new AbortController()
@@ -570,7 +641,7 @@ export default function App() {
       setResult({ source: 'figure', ms: performance.now() - startedAt, saved })
       const segments: Segment[] = [{ text: ex.summary, box: null }]
       if (opts.prefix) segments.unshift({ text: opts.prefix, box: null })
-      sayParts(segments, startedAt)
+      sayParts(segments, startedAt, readOn)
     }
     // 同じ図を前に説明していれば、AI に聞き直さずにすぐ読む（速く、料金もかからず、説明の範囲も毎回同じになる）
     const hit = id ? findSaved(await savedExplanations(id, pageNum), target) : undefined
@@ -608,7 +679,7 @@ export default function App() {
     setFigure(null)
     setText(read)
     setResult({ source: 'ai', ms: performance.now() - startedAt })
-    say((opts.prefix ?? '') + read, startedAt)
+    sayParts([{ text: (opts.prefix ?? '') + read, box: null }], startedAt, readOn)
   }
 
   /** PDF の文字データから取り出したまとまりを読む。読んでいる行を光らせる */
@@ -619,9 +690,7 @@ export default function App() {
     setText(displayText(hit.lines))
     setHighlights(hit.boxes)
     setResult({ source: 'pdf', ms: performance.now() - startedAt })
-    const segments: Segment[] = hit.lines.map((line, i) => ({ text: line, box: hit.boxes[i] ?? null }))
-    if (prefix) segments.unshift({ text: prefix, box: null })
-    sayParts(segments, startedAt)
+    sayParts(hitSegments(hit, prefix), startedAt, readOn)
   }
 
   /** 説明した図の、くわしい説明を読む。読んでいる文が話している部品を光らせる */
@@ -631,7 +700,7 @@ export default function App() {
     setSelection(null)
     setHighlights(f.box ? [f.box] : [])
     setText(f.steps.map((st) => st.text).join(''))
-    sayParts(f.steps, startedAt)
+    sayParts(f.steps, startedAt, readOn)
   }
 
   const onDetailButton = () => {
@@ -774,9 +843,11 @@ export default function App() {
     }
   }
 
-  const stepNow = async (dir: 1 | -1) => {
+  /** samePage: ページを通して読むときの「次」。ページの終わりで止まり、次のページへは進まない */
+  const stepNow = async (dir: 1 | -1, samePage = false) => {
     if (!doc) return
     const cur = cursorRef.current
+    if (samePage && (!cur || cur.pageNumber !== pageNumberRef.current)) return
     let n = cur?.pageNumber ?? pageNumberRef.current
     let p = await getPage(doc, n)
     let items = await readingItems(p)
@@ -788,6 +859,10 @@ export default function App() {
     let turned = false
     // ページの終わりまで来たら、次（前）のページへ進む
     while (index < 0 || index >= items.length) {
+      if (samePage) {
+        say('このページはここまでです。')
+        return
+      }
       n += dir
       if (n < 1 || n > doc.numPages) {
         say(dir === 1 ? '最後のページの終わりです。' : '最初のページの始めです。')
@@ -810,11 +885,14 @@ export default function App() {
       setPageNumber(n)
     }
     void readItem(p, n, items[index], turned ? `${n}ページ目です。` : '')
+    // ページを通して読むときは、次のまとまりの声を今のうちに作っておく
+    const next = items[index + 1]
+    if (autoReadRef.current && dir === 1 && next?.type === 'text' && !next.garbled) prepareParts(hitSegments(next))
   }
 
-  const step = (dir: 1 | -1) => {
+  const step = (dir: 1 | -1, samePage = false) => {
     unlockSpeech()
-    navRef.current = navRef.current.then(() => stepNow(dir)).catch(() => undefined)
+    navRef.current = navRef.current.then(() => stepNow(dir, samePage)).catch(() => undefined)
   }
   const stepRef = useRef(step)
   useEffect(() => {
@@ -839,12 +917,12 @@ export default function App() {
       if (!readingNext) move(CAMERA_HOME, zoomOutSec)
       return
     }
-    const next = cameraFor(focus)
+    const next = cameraFor(focus, cameraMax)
     const current = cameraRef.current
     // 次の行が今の画面の中に見えていて、寄り具合もほぼ同じなら動かさない（細かく動くと酔うため）
     if (cameraShows(current, focus) && Math.abs(current.scale - next.scale) < 0.12) return
     move(next, zoomInSec)
-  }, [focus, cameraOn, zoomInSec, zoomOutSec, readingNext])
+  }, [focus, cameraOn, cameraMax, zoomInSec, zoomOutSec, readingNext])
 
   useEffect(() => {
     localStorage.setItem('autoZoom', autoZoom ? 'on' : 'off')
@@ -1132,8 +1210,31 @@ export default function App() {
               読む所に寄る
             </button>
           )}
+          {doc && (
+            <button
+              type="button"
+              className={`btn toggle ${autoRead ? 'on' : ''}`}
+              aria-pressed={autoRead}
+              title="1つ読み終えたら、このページの終わりまで止まらずに次を読みます（次のページへは進みません）"
+              onClick={() => setAutoRead((on) => !on)}
+            >
+              ページを通して読む
+            </button>
+          )}
           {doc && autoZoom && (
             <>
+              <label className="rate">
+                <span>寄る倍率 {cameraMax.toFixed(1)}倍</span>
+                <input
+                  type="range"
+                  aria-label="読む所に寄るときの拡大の上限"
+                  min={CAMERA_MAX_MIN}
+                  max={CAMERA_MAX_LIMIT}
+                  step={0.1}
+                  value={cameraMax}
+                  onChange={(e) => setCameraMax(Number(e.target.value))}
+                />
+              </label>
               <label className="rate">
                 <span>寄る {zoomInSec.toFixed(1)}秒</span>
                 <input

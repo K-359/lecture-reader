@@ -214,6 +214,16 @@ export function speak(text: string, opts: SpeakOptions) {
   else speakBrowser(parts, starts, opts)
 }
 
+/**
+ * 次に読む文の、最初のかたまりの声を先に作っておく（できた声は覚えておき、読むときにそのまま使う）。
+ * ブラウザの声は先に作れないので何もしない
+ */
+export function prefetchSpeech(text: string, opts: Pick<SpeakOptions, 'engine' | 'rate' | 'speaker' | 'azureVoice'>) {
+  if (opts.engine === 'browser') return
+  const first = splitText(text, opts.engine === 'voicevox' || opts.engine === 'aivis')[0]
+  if (first) synthesizeCached(first, opts as SpeakOptions, new AbortController().signal).catch(() => undefined)
+}
+
 function speakBrowser(parts: string[], starts: number[], opts: SpeakOptions) {
   if (!speechSupported) {
     opts.onEnd()
