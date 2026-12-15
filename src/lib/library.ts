@@ -7,7 +7,7 @@
  * PDF は中身のハッシュ（SHA-256）で見分ける。名前を変えても同じ PDF なら同じものとして扱う。
  * 保存に失敗しても（容量がいっぱい・プライベートブラウズなど）、アプリはそのまま使えるようにする。
  */
-import type { Explanation } from './api'
+import type { Explanation, PageInfo } from './api'
 import type { Box } from './textLayer'
 
 /** 覚えておく PDF の数。古いものから消す */
@@ -136,21 +136,24 @@ export async function rememberExplanation(id: string, page: number, ex: Explanat
   }
 }
 
-type FiguresRecord = { key: string; figures: Box[] }
+type FiguresRecord = { key: string; figures: Box[]; summary?: string }
 
-/** ページの図の範囲。まだ聞いていなければ null。図の説明と同じ置き場所に「:figures」を付けた名前で置く（PDF を消すと一緒に消える） */
-export async function savedFigures(id: string, page: number): Promise<Box[] | null> {
+/**
+ * ページの図の範囲と要点。まだ聞いていなければ null（要点を聞く前に覚えたものも、聞き直すので null）。
+ * 図の説明と同じ置き場所に「:figures」を付けた名前で置く（PDF を消すと一緒に消える）
+ */
+export async function savedFigures(id: string, page: number): Promise<PageInfo | null> {
   try {
     const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}:figures`))) as FiguresRecord | undefined
-    return rec?.figures ?? null
+    return rec && typeof rec.summary === 'string' ? { figures: rec.figures, summary: rec.summary } : null
   } catch {
     return null
   }
 }
 
-export async function rememberFigures(id: string, page: number, figures: Box[]): Promise<void> {
+export async function rememberFigures(id: string, page: number, info: PageInfo): Promise<void> {
   try {
-    await done((await store('explanations', 'readwrite')).put({ key: `${id}:${page}:figures`, figures } satisfies FiguresRecord))
+    await done((await store('explanations', 'readwrite')).put({ key: `${id}:${page}:figures`, ...info } satisfies FiguresRecord))
   } catch (e) {
     console.warn('ページの図の範囲を端末に覚えられませんでした', e)
   }

@@ -394,9 +394,9 @@ app.post('/api/explain', async (c) => {
 // ---------- ページの図の範囲（順に読むとき用） ----------
 
 /**
- * ページ全体の画像から、図（線や矢印で描いた図・グラフ・表・写真など）の範囲を答えさせる。
+ * ページ全体の画像から、図（線や矢印で描いた図・グラフ・表・写真など）の範囲と、ページの要点のひとことを答えさせる。
  * ↓で順に読むとき、図の中のラベルをばらばらに読まず、図をまとめて説明するのに使う。
- * 返事: { figures: [{ kind, box }] }（box はページに対する 0〜1 の割合）
+ * 返事: { figures: [{ kind, box }], summary }（box はページに対する 0〜1 の割合）
  */
 app.post('/api/figures', async (c) => {
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
@@ -422,11 +422,11 @@ app.post('/api/figures', async (c) => {
       },
       { signal: c.req.raw.signal },
     )
-    if (response.stop_reason === 'refusal') return c.json({ figures: [] })
+    if (response.stop_reason === 'refusal') return c.json({ figures: [], summary: '' })
     const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
-    let parsed: { figures?: unknown } = {}
+    let parsed: { figures?: unknown; summary?: unknown } = {}
     try {
-      parsed = JSON.parse(json) as { figures?: unknown }
+      parsed = JSON.parse(json) as { figures?: unknown; summary?: unknown }
     } catch {
       console.error('[figures] 返事の形が正しくありません:', json.slice(0, 200))
       return c.json({ error: '図の範囲を取れませんでした。' }, 502)
@@ -441,7 +441,8 @@ app.post('/api/figures', async (c) => {
     console.log(
       `[figures] ${Date.now() - startedAt}ms ${figures.length}個 model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
     )
-    return c.json({ figures })
+    const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : ''
+    return c.json({ figures, summary })
   } catch (error) {
     if (c.req.raw.signal.aborted) return c.body(null, 204)
     return c.json(...apiErrorResponse('figures', error))

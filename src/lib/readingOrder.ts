@@ -12,6 +12,22 @@ export type ReadingItem =
   | ({ type: 'text' } & TextHit & { box: Box })
   | { type: 'image'; box: Box }
   | { type: 'figure'; box: Box }
+  /** ページの要点のひとこと（AI が作る）。ページの上には場所がないので、範囲はページの外に置く */
+  | { type: 'overview'; box: Box; text: string }
+
+/** 要点の範囲。ページの外にあるので、押した場所から探すときに見つからない */
+const OVERVIEW_BOX: Box = { left: -1, top: -1, right: -1, bottom: -1 }
+
+/**
+ * ページの要点を、タイトルのすぐ次に入れる。最初のまとまりがページの上の方の文字ならタイトルとみなし、その次に。
+ * そうでなければ一番前に入れる
+ */
+export function withOverview(items: ReadingItem[], text: string): ReadingItem[] {
+  const overview: ReadingItem = { type: 'overview', box: OVERVIEW_BOX, text }
+  const first = items[0]
+  const at = first?.type === 'text' && first.box.top < 0.2 ? 1 : 0
+  return [...items.slice(0, at), overview, ...items.slice(at)]
+}
 
 /** これより狭い空白は、段や行の区切りとみなさない（ページの幅・高さに対する割合） */
 const MIN_GAP = 0.004

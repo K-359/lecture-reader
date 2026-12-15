@@ -90,18 +90,24 @@ export async function explainAt(
   }
 }
 
-/** ページの図の範囲（線や矢印で描いた図・グラフ・表・写真など）を AI に聞く。順に読むとき、図をまとめて説明するのに使う */
+/** ページの図の範囲と、ページの要点のひとこと */
+export type PageInfo = { figures: Box[]; summary: string }
+
+/**
+ * ページの図の範囲（線や矢印で描いた図・グラフ・表・写真など）と、ページの要点のひとことを AI に聞く。
+ * 順に読むとき、図をまとめて説明し、タイトルの次に要点を言うのに使う
+ */
 export async function findFigures(
   image: { pageImage: string; pageWidth: number; pageHeight: number },
   signal?: AbortSignal,
-): Promise<Box[]> {
+): Promise<PageInfo> {
   const res = await apiFetch('/api/figures', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(image),
     signal,
   })
-  const data = (await res.json().catch(() => ({}))) as { figures?: { box: Box }[]; error?: string }
+  const data = (await res.json().catch(() => ({}))) as { figures?: { box: Box }[]; summary?: string; error?: string }
   if (!res.ok || !Array.isArray(data.figures)) throw new Error(data.error ?? '図の範囲を取れませんでした。')
-  return data.figures.map((f) => f.box)
+  return { figures: data.figures.map((f) => f.box), summary: typeof data.summary === 'string' ? data.summary : '' }
 }

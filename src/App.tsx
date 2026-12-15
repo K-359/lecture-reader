@@ -30,7 +30,7 @@ import {
 import { looksLikeCode } from './lib/codeSpeech'
 import { useHoldRepeat } from './lib/useHoldRepeat'
 import { toSpeakable } from './lib/speechText'
-import { anchorOf, locate, readingItems, type ReadingItem } from './lib/readingOrder'
+import { anchorOf, locate, readingItems, withOverview, type ReadingItem } from './lib/readingOrder'
 import { pageFigures, pageFiguresIfReady } from './lib/pageFigures'
 import { findTextAt, pageHasText, prefetchText, type Box, type TextHit } from './lib/textLayer'
 import './App.css'
@@ -41,7 +41,7 @@ type Status =
   | { kind: 'speaking' }
   | { kind: 'error'; message: string }
 
-type Source = 'pdf' | 'ai' | 'figure'
+type Source = 'pdf' | 'ai' | 'figure' | 'overview'
 
 /** 説明した図。同じ図をもう一度押すか「くわしく」で steps（くわしい説明）を読む */
 type Figure = {
@@ -259,6 +259,8 @@ export default function App() {
   )
   /** ページを通して読む：1つ読み終えたら、止めるかページの終わりまで、同じページの次のまとまりを続けて読む */
   const [autoRead, setAutoRead] = useState(() => localStorage.getItem('autoRead') === 'on')
+  /** 順に読むとき、ページのタイトルの次に、ページの要点をひとこと言う（AI が図の範囲と一緒に作る） */
+  const [overview, setOverview] = useState(() => localStorage.getItem('overview') !== 'off')
   /** ページを通して読むとき、図は「ひとこと」のあと「くわしく」まで読んでから次へ進む */
   const [autoDetail, setAutoDetail] = useState(() => localStorage.getItem('autoDetail') === 'on')
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
@@ -336,10 +338,12 @@ export default function App() {
   const pendingExplanationsRef = useRef(new Map<string, PendingExplanation>())
   const autoReadRef = useRef(autoRead)
   const autoDetailRef = useRef(autoDetail)
+  const overviewRef = useRef(overview)
   useEffect(() => {
     autoReadRef.current = autoRead
     autoDetailRef.current = autoDetail
-  }, [autoRead, autoDetail])
+    overviewRef.current = overview
+  }, [autoRead, autoDetail, overview])
   const pageNumberRef = useRef(pageNumber)
   useEffect(() => {
     pageNumberRef.current = pageNumber
@@ -351,6 +355,7 @@ export default function App() {
   useEffect(() => localStorage.setItem('cameraMax', String(cameraMax)), [cameraMax])
   useEffect(() => localStorage.setItem('autoRead', autoRead ? 'on' : 'off'), [autoRead])
   useEffect(() => localStorage.setItem('autoDetail', autoDetail ? 'on' : 'off'), [autoDetail])
+  useEffect(() => localStorage.setItem('overview', overview ? 'on' : 'off'), [overview])
   useEffect(() => localStorage.setItem('engine', engine), [engine])
   useEffect(() => localStorage.setItem('speaker', String(speaker)), [speaker])
   useEffect(() => localStorage.setItem('aivisSpeaker', String(aivisSpeaker)), [aivisSpeaker])
@@ -874,6 +879,16 @@ export default function App() {
     const { controller, startedAt } = begin()
     setMarker(null)
     setFigure(null)
+    if (item.type === 'overview') {
+      setHighlights([])
+      setSelection(null)
+      setText(item.text)
+      setResult({ source: 'overview', ms: performance.now() - startedAt })
+      const segments: Segment[] = [{ text: item.text, box: null }]
+      if (prefix) segments.unshift({ text: prefix, box: null })
+      sayParts(segments, startedAt, readOn)
+      return
+    }
     if (item.type === 'text' && !item.garbled) {
       readHit(item, startedAt, prefix)
       return
@@ -901,11 +916,11 @@ export default function App() {
    */
   const prefetchExplanations = async (p: PDFPageProxy, n: number) => {
     const id = docId
-    const items = await readingItems(p, await pageFigures(p, id, n))
+    const items = await readingItems(p, (await pageFigures(p, id, n)).figures)
     const saved = id ? await savedExplanations(id, n) : []
     const pending = pendingExplanationsRef.current
     for (const item of items) {
-      if (item.type === 'text') continue
+      if (item.type !== 'figure' && item.type !== 'image') continue
       const target: ExplainTarget = { type: 'rect', ...item.box }
       const key = figureKey(id, n, target)
       if (pending.has(key) || findSaved(saved, target)) continue
@@ -931,13 +946,15 @@ export default function App() {
    */
   const itemsOf = async (p: PDFPageProxy, n: number, wait: boolean): Promise<ReadingItem[] | null> => {
     const gen = speakGenRef.current
-    let figures = await pageFiguresIfReady(p, docId, n)
-    if (!figures && wait) {
+    let info = await pageFiguresIfReady(p, docId, n)
+    if (!info && wait) {
       setStatus({ kind: 'reading' })
-      figures = await pageFigures(p, docId, n)
+      info = await pageFigures(p, docId, n)
       if (gen !== speakGenRef.current) return null
     }
-    return readingItems(p, figures ?? [])
+    const items = await readingItems(p, info?.figures ?? [])
+    // ページの要点は、タイトルの次に読む（タイトルを読んでいる間に AI から届く）
+    return overviewRef.current && info?.summary ? withOverview(items, info.summary) : items
   }
 
   /** 順に読む場所を覚える。ページを通して読むときは、そのページの図の範囲を今のうちに聞いておく */
@@ -994,8 +1011,9 @@ export default function App() {
     // ページを通して読むときは、次のまとまりの声を今のうちに作っておく
     const next = items[index + 1]
     if (autoReadRef.current && dir === 1 && next?.type === 'text' && !next.garbled) prepareParts(hitSegments(next))
+    if (autoReadRef.current && dir === 1 && next?.type === 'overview') prepareParts([{ text: next.text, box: null }])
     // 次が図なら、説明のひとことができしだい、その声も作っておく
-    if (autoReadRef.current && dir === 1 && next && next.type !== 'text') {
+    if (autoReadRef.current && dir === 1 && (next?.type === 'figure' || next?.type === 'image')) {
       void summaryOf(n, next.box).then((summary) => summary && prepareParts([{ text: summary, box: null }]))
     }
   }
@@ -1351,6 +1369,17 @@ export default function App() {
               図はくわしく読む
             </button>
           )}
+          {doc && (
+            <button
+              type="button"
+              className={`btn toggle ${overview ? 'on' : ''}`}
+              aria-pressed={overview}
+              title="▼ で順に読むとき、ページのタイトルの次に、何のページかをひとことで言います"
+              onClick={() => setOverview((on) => !on)}
+            >
+              ページの要点を言う
+            </button>
+          )}
           {doc && autoZoom && (
             <>
               <label className="rate">
@@ -1585,7 +1614,15 @@ export default function App() {
             {status.kind === 'error' && <span className="badge error">{status.message}</span>}
             {result && status.kind !== 'error' && status.kind !== 'reading' && (
               <span className="badge source">
-                {result.source === 'pdf' ? 'PDFの文字' : result.source === 'figure' ? (result.saved ? '保存した図の説明' : 'AIで図を説明') : 'AIで読み取り'}・{(result.ms / 1000).toFixed(1)}秒
+                {result.source === 'pdf'
+                  ? 'PDFの文字'
+                  : result.source === 'figure'
+                    ? result.saved
+                      ? '保存した図の説明'
+                      : 'AIで図を説明'
+                    : result.source === 'overview'
+                      ? 'ページの要点'
+                      : 'AIで読み取り'}・{(result.ms / 1000).toFixed(1)}秒
                 {voiceMs !== null && `／声まで ${(voiceMs / 1000).toFixed(1)}秒`}
               </span>
             )}
