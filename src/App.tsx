@@ -83,6 +83,14 @@ function inside(b: Box, x: number, y: number) {
   return x >= b.left && x <= b.right && y >= b.top && y <= b.bottom
 }
 
+/** 先読みで頼んである図の説明。ひとことは、くわしい説明より先に届く */
+type PendingExplanation = { summary: Promise<ExplainSummary>; full: Promise<Explanation> }
+
+/** 先読みした図の説明を探すための名前（PDF・ページ・範囲） */
+function figureKey(docId: string | null, page: number, b: Box): string {
+  return `${docId}:${page}:${[b.left, b.top, b.right, b.bottom].map((v) => v.toFixed(4)).join(',')}`
+}
+
 /** 2点を対角とする範囲（ページに対する 0〜1 の割合） */
 function boxFrom(rect: DOMRect, x0: number, y0: number, x1: number, y1: number): Box {
   const nx = (v: number) => Math.min(1, Math.max(0, (v - rect.left) / rect.width))
@@ -324,6 +332,8 @@ export default function App() {
   const navRef = useRef<Promise<void>>(Promise.resolve())
   /** 読み上げを始めるたび・止めるたびに増やす。古い読み上げの「読み終わった」を見分ける */
   const speakGenRef = useRef(0)
+  /** 先読みで頼んである図の説明（キーは figureKey）。図に着いたとき、届いていればすぐ読み、途中なら届くのを待つ */
+  const pendingExplanationsRef = useRef(new Map<string, PendingExplanation>())
   const autoReadRef = useRef(autoRead)
   const autoDetailRef = useRef(autoDetail)
   useEffect(() => {
@@ -677,11 +687,21 @@ export default function App() {
     // 同じ図を前に説明していれば、AI に聞き直さずにすぐ読む（速く、料金もかからず、説明の範囲も毎回同じになる）
     const hit = id ? findSaved(await savedExplanations(id, pageNum), target) : undefined
     if (controller.signal.aborted) return
-    let ex: Explanation
-    if (hit) {
-      saved = true
-      ex = hit
-    } else {
+    let ex = hit
+    if (hit) saved = true
+    // 先読みで頼んである説明があれば、それを使う。ひとことが届いたらすぐ読み始め、くわしい説明は届くのを待つ
+    const pending = !hit && target.type === 'rect' ? pendingExplanationsRef.current.get(figureKey(id, pageNum, target)) : undefined
+    if (pending) {
+      void pending.summary.then(showSummary)
+      ex = await pending.full.catch(() => undefined)
+      if (controller.signal.aborted) return
+      if (!ex && spoken) {
+        detailReady(null)
+        throw new Error('図の説明を作れませんでした。')
+      }
+    }
+    // 先読みが失敗していて、まだ何も読んでいなければ、ここで頼み直す
+    if (!ex) {
       const images = target.type === 'point' ? await captureAround(p, target.x, target.y) : await captureRegion(p, target)
       try {
         ex = await explainAt(images, target, controller.signal, showSummary)
@@ -875,6 +895,36 @@ export default function App() {
   }
 
   /**
+   * ページの図（AI が見つけた図と、貼られた画像）の説明を、着く前に頼んでおく（先読み）。
+   * 順に読み始めたページで1回だけ動き、図の範囲が分かるのを待ってから、まだ説明のない図をまとめて頼む。
+   * できた説明は端末に覚えるので、図に着いたときや、あとで図を押したときに待たずに読める
+   */
+  const prefetchExplanations = async (p: PDFPageProxy, n: number) => {
+    const id = docId
+    const items = await readingItems(p, await pageFigures(p, id, n))
+    const saved = id ? await savedExplanations(id, n) : []
+    const pending = pendingExplanationsRef.current
+    for (const item of items) {
+      if (item.type === 'text') continue
+      const target: ExplainTarget = { type: 'rect', ...item.box }
+      const key = figureKey(id, n, target)
+      if (pending.has(key) || findSaved(saved, target)) continue
+      let summaryReady: (s: ExplainSummary) => void = () => undefined
+      const summary = new Promise<ExplainSummary>((resolve) => (summaryReady = resolve))
+      const full = captureRegion(p, item.box)
+        .then((images) => explainAt(images, target, new AbortController().signal, summaryReady))
+        .then((ex) => {
+          summaryReady(ex)
+          if (id && ex.steps.length > 0) void rememberExplanation(id, n, ex)
+          return ex
+        })
+      // 失敗したら忘れて、図に着いたときに頼み直す
+      full.catch(() => pending.delete(key))
+      pending.set(key, { summary, full })
+    }
+  }
+
+  /**
    * ページの「読むもの」の並び。図の範囲（AI に聞く）が分かっていれば、図をまとめて1つにする。
    * wait: 図の範囲が分かるまで待つ。ページの最初のまとまりは待たずに読み始め（たいていタイトル）、
    * それを読んでいる間に図の範囲を聞いておく。途中で止められたら（別の所を押したなど）null
@@ -893,7 +943,7 @@ export default function App() {
   /** 順に読む場所を覚える。ページを通して読むときは、そのページの図の範囲を今のうちに聞いておく */
   const setCursor = (n: number, box: Box) => {
     cursorRef.current = { pageNumber: n, box }
-    if (autoReadRef.current && doc) void getPage(doc, n).then((p) => pageFigures(p, docId, n))
+    if (autoReadRef.current && doc) void getPage(doc, n).then((p) => prefetchExplanations(p, n)).catch(() => undefined)
   }
 
   /** samePage: ページを通して読むときの「次」。ページの終わりで止まり、次のページへは進まない */
@@ -935,6 +985,7 @@ export default function App() {
       index = dir === 1 ? 0 : items.length - 1
     }
     cursorRef.current = { pageNumber: n, box: anchorOf(items[index]) }
+    void prefetchExplanations(p, n).catch(() => undefined)
     if (turned) {
       setSelection(null)
       setPageNumber(n)
@@ -943,6 +994,19 @@ export default function App() {
     // ページを通して読むときは、次のまとまりの声を今のうちに作っておく
     const next = items[index + 1]
     if (autoReadRef.current && dir === 1 && next?.type === 'text' && !next.garbled) prepareParts(hitSegments(next))
+    // 次が図なら、説明のひとことができしだい、その声も作っておく
+    if (autoReadRef.current && dir === 1 && next && next.type !== 'text') {
+      void summaryOf(n, next.box).then((summary) => summary && prepareParts([{ text: summary, box: null }]))
+    }
+  }
+
+  /** 図の説明のひとこと。端末に覚えてあればそれを、先読み中なら届くのを待って返す */
+  const summaryOf = async (n: number, box: Box): Promise<string | undefined> => {
+    const target: ExplainTarget = { type: 'rect', ...box }
+    const saved = docId ? findSaved(await savedExplanations(docId, n), target) : undefined
+    if (saved) return saved.summary
+    const pending = pendingExplanationsRef.current.get(figureKey(docId, n, target))
+    return pending?.summary.then((s) => s.summary).catch(() => undefined)
   }
 
   const step = (dir: 1 | -1, samePage = false) => {
