@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent } from 'react'
-import { explainAt, readAt, type ExplainStep, type ExplainSummary, type ExplainTarget, type Explanation } from './lib/api'
+import {
+  askAbout,
+  explainAt,
+  readAt,
+  type AskTurn,
+  type ExplainStep,
+  type ExplainSummary,
+  type ExplainTarget,
+  type Explanation,
+} from './lib/api'
+import { startRecording, toWav16k, transcribe, type Recording } from './lib/voiceInput'
 import { LOGIN_REQUIRED_EVENT } from './lib/apiFetch'
-import { captureAround, captureRegion } from './lib/capture'
+import { captureAround, capturePage, captureRegion } from './lib/capture'
 import {
   fileIdOf,
   loadFile as loadSavedFile,
@@ -41,7 +51,7 @@ type Status =
   | { kind: 'speaking' }
   | { kind: 'error'; message: string }
 
-type Source = 'pdf' | 'ai' | 'figure' | 'overview'
+type Source = 'pdf' | 'ai' | 'figure' | 'overview' | 'answer'
 
 /** 説明した図。同じ図をもう一度押すか「くわしく」で steps（くわしい説明）を読む */
 type Figure = {
@@ -297,6 +307,12 @@ export default function App() {
   const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight })
   /** 上の操作バーと下の読み取り欄を隠して、PDF を広く見せる */
   const [chromeHidden, setChromeHidden] = useState(false)
+  /**
+   * 下の帯の段の数。ボタンが横に収まらない幅の画面（縦向きの iPad など）では2段にする。
+   * 文字は 22px より小さくできないので、ボタンを縮めるかわりに段を増やす（縦向きなら上下に余りがある）
+   */
+  const [barRows, setBarRows] = useState<1 | 2>(1)
+  const edgeBarRef = useRef<HTMLDivElement>(null)
   /** 読んでいる場所へ少し拡大して寄る。動きが苦手な設定（視差効果を減らす）の人は、既定で切る */
   const [autoZoom, setAutoZoom] = useState(() => {
     const saved = localStorage.getItem('autoZoom')
@@ -336,6 +352,11 @@ export default function App() {
   const speakGenRef = useRef(0)
   /** 先読みで頼んである図の説明（キーは figureKey）。図に着いたとき、届いていればすぐ読み、途中なら届くのを待つ */
   const pendingExplanationsRef = useRef(new Map<string, PendingExplanation>())
+  /** 声で質問：recording は録音中、thinking は聞き取り・答えを作っている間 */
+  const [asking, setAsking] = useState<'idle' | 'recording' | 'thinking'>('idle')
+  const recordingRef = useRef<{ rec: Recording; timer: number } | null>(null)
+  /** 同じページで続けて聞いたときに渡す、これまでの質問と答え。ページが変わったら忘れる */
+  const askHistoryRef = useRef<{ pageNumber: number; turns: AskTurn[] }>({ pageNumber: 0, turns: [] })
   const autoReadRef = useRef(autoRead)
   const autoDetailRef = useRef(autoDetail)
   const overviewRef = useRef(overview)
@@ -493,15 +514,33 @@ export default function App() {
 
   // ページを描く。100% のときはページ全体が表示領域にちょうど収まる大きさ。画素数は画面の解像度に合わせる
   const aspect = page ? pageAspect(page) : 1.414
-  // 全画面のときの余りで帯の高さを決める。メニューを開いたときも同じ高さにして、ボタンの位置と大きさを変えない
+  // 全画面のときの余りで帯の高さを決める。メニューを開いたときも同じ高さにして、ボタンの位置と大きさを変えない。
+  // 2段のときは、余りを2段で分ける（1段ぶんの高さを返す）
+  const spare = windowSize.height - windowSize.width * aspect
   const edgeBarHeight = page
-    ? Math.round(Math.min(EDGE_BAR_MAX, Math.max(EDGE_BAR_MIN, windowSize.height - windowSize.width * aspect)))
+    ? Math.round(Math.min(EDGE_BAR_MAX, Math.max(EDGE_BAR_MIN, barRows === 2 ? spare / 2 : spare)))
     : EDGE_BAR_MIN
   const fitWidth = Math.min(viewerSize.width, viewerSize.height / aspect)
   const cssWidth = Math.max(200, Math.floor(fitWidth * zoom))
   const cssHeight = Math.floor(cssWidth * aspect)
   const pageFits = cssWidth <= viewerSize.width + 1 && cssHeight <= viewerSize.height + 1
   const viewerWidth = viewerSize.width
+
+  // 下の帯が1段に収まるかを、描いたあとに測る。1段で収まらなければ2段に、2段のときに1段で収まる幅になったら1段に戻す
+  useLayoutEffect(() => {
+    const bar = edgeBarRef.current
+    if (!bar) return
+    const style = getComputedStyle(bar)
+    const gap = parseFloat(style.columnGap) || 0
+    const groups = [...bar.children].map((g) => g.getBoundingClientRect().width)
+    const oneRow =
+      groups.reduce((sum, w) => sum + w, 0) +
+      gap * Math.max(0, groups.length - 1) +
+      parseFloat(style.paddingLeft) +
+      parseFloat(style.paddingRight)
+    const next = oneRow > bar.clientWidth + 1 ? 2 : 1
+    if (next !== barRows) setBarRows(next)
+  }, [barRows, windowSize, doc, page, pageNumber, chromeHidden])
   /** カメラで寄るときは、拡大してもぼやけないよう、そのぶん細かく描いておく */
   const cameraOn = autoZoom && pageFits
   const dpr = window.devicePixelRatio || 1
@@ -871,6 +910,101 @@ export default function App() {
   }
 
   const numPages = doc?.numPages ?? 0
+
+  // ---------- 声で質問する ----------
+  // 「質問」を押すと録音を始め、もう一度押す（「送る」）と、声を文字にしてページについて AI に聞き、答えを読み上げる。
+  // 直前まで読んでいた場所があれば、「この図」「ここ」がそこを指すと分かるように、その場所を囲んだ画像を添える
+
+  /** 録音はこの長さで打ち切って送る */
+  const ASK_MAX_MS = 30000
+
+  const onAskButton = async () => {
+    if (asking === 'recording') {
+      void sendQuestion()
+      return
+    }
+    if (asking === 'thinking' || !page) return
+    stop()
+    unlockSpeech()
+    try {
+      const rec = await startRecording()
+      recordingRef.current = { rec, timer: window.setTimeout(() => void sendQuestion(), ASK_MAX_MS) }
+      setAsking('recording')
+      setMarker(null)
+      setFigure(null)
+      setResult(null)
+      setText('質問をどうぞ。話し終えたら「送る」を押してください。')
+    } catch (err) {
+      setStatus({
+        kind: 'error',
+        message:
+          err instanceof DOMException && err.name === 'NotAllowedError'
+            ? 'マイクの使用が許可されていません。設定でマイクを許可してください。'
+            : err instanceof Error
+              ? err.message
+              : 'マイクを使えません。',
+      })
+    }
+  }
+
+  const sendQuestion = async () => {
+    const recording = recordingRef.current
+    recordingRef.current = null
+    if (!recording || !page) return
+    clearTimeout(recording.timer)
+    const p = page
+    const n = pageNumber
+    setAsking('thinking')
+    const { controller, startedAt } = begin()
+    try {
+      const question = await transcribe(await toWav16k(await recording.rec.stop()), controller.signal)
+      if (controller.signal.aborted) return
+      if (!question) {
+        say('聞き取れませんでした。もう一度「質問」を押して、聞いてください。')
+        return
+      }
+      setText(`質問：${question}`)
+      // 直前まで読んでいた場所（同じページのとき）。要点（ページの外）は場所がないので使わない
+      const items = await readingItems(p, (await pageFiguresIfReady(p, docId, n))?.figures ?? [])
+      const cur = cursorRef.current
+      const item = cur && cur.pageNumber === n && cur.box.left >= 0 ? items[locate(items, cur.box)] : undefined
+      const images = item ? await captureRegion(p, item.box) : await capturePage(p)
+      const history = askHistoryRef.current.pageNumber === n ? askHistoryRef.current.turns : []
+      const res = await askAbout(
+        {
+          ...images,
+          question,
+          pageText: items.flatMap((it) => (it.type === 'text' ? [it.lines.join('\n')] : [])).join('\n'),
+          focusText: item ? text : '',
+          history,
+        },
+        controller.signal,
+      )
+      if (controller.signal.aborted) return
+      askHistoryRef.current = { pageNumber: n, turns: [...history, { question, answer: res.answer }].slice(-4) }
+      setText(`質問：${question}\n\n${res.answer}`)
+      setSelection(null)
+      setHighlights(res.box ? [res.box] : [])
+      setResult({ source: 'answer', ms: performance.now() - startedAt })
+      sayParts([{ text: res.answer, box: res.box }], startedAt)
+    } catch (err) {
+      fail(controller, err)
+    } finally {
+      setAsking('idle')
+    }
+  }
+
+  // ページを移ったり PDF を閉じたりしたら、録音中でもやめる
+  useEffect(() => {
+    return () => {
+      const r = recordingRef.current
+      if (!r) return
+      clearTimeout(r.timer)
+      r.rec.cancel()
+      recordingRef.current = null
+      setAsking('idle')
+    }
+  }, [page])
 
   // ---------- ↓↑キーで、次・前のまとまりを読む ----------
 
@@ -1622,7 +1756,9 @@ export default function App() {
                       : 'AIで図を説明'
                     : result.source === 'overview'
                       ? 'ページの要点'
-                      : 'AIで読み取り'}・{(result.ms / 1000).toFixed(1)}秒
+                      : result.source === 'answer'
+                        ? '質問への答え'
+                        : 'AIで読み取り'}・{(result.ms / 1000).toFixed(1)}秒
                 {voiceMs !== null && `／声まで ${(voiceMs / 1000).toFixed(1)}秒`}
               </span>
             )}
@@ -1642,7 +1778,7 @@ export default function App() {
           帯を上下 2 本にすると、4:3 の資料では PDF がかなり小さくなるため。
           ボタンの位置は読み上げ中かどうかでも、メニューを開いても変えない（見えにくい人が場所で覚えられるように）。
           メニューを開いたときは、読み取り欄がこの帯の上に出る */}
-      <div className="edge-bar">
+      <div ref={edgeBarRef} className={`edge-bar ${barRows === 2 ? 'two-rows' : ''}`}>
         {doc ? (
           <>
             <div className="edge-group">
@@ -1665,6 +1801,15 @@ export default function App() {
               </button>
               <button type="button" className="btn stop" onClick={stop} disabled={!busy}>
                 ■ 止める
+              </button>
+              <button
+                type="button"
+                className={`btn ask ${asking === 'recording' ? 'recording' : ''}`}
+                onClick={() => void onAskButton()}
+                disabled={asking === 'thinking'}
+                aria-label={asking === 'recording' ? '質問を送る' : '声で質問する'}
+              >
+                {asking === 'recording' ? '● 送る' : asking === 'thinking' ? '考え中' : '質問'}
               </button>
             </div>
             <div className="edge-group">

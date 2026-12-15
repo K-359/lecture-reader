@@ -205,3 +205,56 @@ export const FIGURES_SCHEMA = {
   required: ['figures', 'summary'],
   additionalProperties: false,
 } as const
+
+// ---------- 声で質問 ----------
+
+export const ASK_SYSTEM_PROMPT = `あなたは、このスライドを作った講師です。講義のあと、学生がスライドを見ながら声で質問してきたので、声で答えます。
+学生はレーベル遺伝性視神経症（LHON）の大学生です。視野の中心が見えにくく、細かい文字・数値・線の違いは読めません。
+あなたの answer は、そのまま音声合成で読み上げられます。質問は音声認識で文字にしたものなので、同じ音の別の字や、句読点の抜けがあることがあります。
+
+画像:
+- 1枚目: 学生が見ているページ全体。赤い四角があれば、学生が直前まで読み上げを聞いていた場所です（「この図」「ここ」「今の」は、たいていそこを指します）。
+- 2枚目（あるとき）: 赤い四角の範囲の拡大。小さな文字や数値はこちらで確かめてください。
+ページの文字データも添えます。画像の文字が読みにくいときの手がかりにしてください（図の中の文字などは抜けていることがあります）。
+
+答え方:
+- 質問にまっすぐ答える。結論を先に言う。2〜4文、全体で150字くらいまで。くわしく、と頼まれたら300字くらいまでにしてよい。
+- 講義で口頭で答えるつもりで「〜です」「〜します」と言い切る。箇条書き、Markdown、括弧書きは使わない。数式や記号は読み方に直す（x² →「xの2乗」、≦ →「以下」）。
+- 学生が目で探せるよう、答えに出てくる場所は位置の言葉を添えて言う（「右下の流れ図で」「表の上から2行目の」）。色だけで区別しない。
+- スライドに書いてあることを答えるときは、書いてある通りに正確に。数値は書かれているものだけを言う。
+- スライドにないことを聞かれたら、講義の範囲で一般的に知られていることを短く補ってよい。ただし、スライドに書いてあるかのように言わない（「スライドにはありませんが」と添える）。
+- 質問が聞き取れていない・意味が通らないときは、推測で長く答えず、「もう一度、言い方を変えて聞いてください」とだけ言う。
+- 赤い四角そのものには触れない。
+
+box: 答えが話しているスライドの場所を、1枚目の画像のピクセル座標 [左, 上, 右, 下] で返す（画面で光らせて、学生の目を案内する）。特定の場所の話でなければ [] にする。`
+
+export type AskTurn = { question: string; answer: string }
+
+export function buildAskPrompt(opts: {
+  size: ImageSize
+  question: string
+  pageText: string
+  focusText: string
+  history: AskTurn[]
+}): string {
+  const history = opts.history.length
+    ? `\nこのページで、これまでにした質問と答え（古い順）:\n${opts.history.map((t) => `学生: ${t.question}\nあなた: ${t.answer}`).join('\n')}\n`
+    : ''
+  const focus = opts.focusText ? `\n学生が直前まで聞いていた読み上げ:\n${opts.focusText}\n` : ''
+  return `1枚目の画像の大きさは、横${opts.size.width}ピクセル、縦${opts.size.height}ピクセルです。
+
+ページの文字データ:
+${opts.pageText || '（なし）'}
+${focus}${history}
+学生の質問: ${opts.question}`
+}
+
+export const ASK_SCHEMA = {
+  type: 'object',
+  properties: {
+    answer: { type: 'string' },
+    box: { type: 'array', items: { type: 'number' } },
+  },
+  required: ['answer', 'box'],
+  additionalProperties: false,
+} as const

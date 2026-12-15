@@ -111,3 +111,31 @@ export async function findFigures(
   if (!res.ok || !Array.isArray(data.figures)) throw new Error(data.error ?? '図の範囲を取れませんでした。')
   return { figures: data.figures.map((f) => f.box), summary: typeof data.summary === 'string' ? data.summary : '' }
 }
+
+/** 声での質問のやり取り（同じページで続けて聞いたとき、前の質問を踏まえて答えてもらう） */
+export type AskTurn = { question: string; answer: string }
+
+/** ページについての質問に答えてもらう。box は答えが話している場所（なければ null） */
+export async function askAbout(
+  req: {
+    pageImage: string
+    detailImage?: string
+    pageWidth: number
+    pageHeight: number
+    question: string
+    pageText: string
+    focusText: string
+    history: AskTurn[]
+  },
+  signal?: AbortSignal,
+): Promise<{ answer: string; box: Box | null }> {
+  const res = await apiFetch('/api/ask', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    signal,
+  })
+  const data = (await res.json().catch(() => ({}))) as { answer?: string; box?: Box | null; error?: string }
+  if (!res.ok || typeof data.answer !== 'string') throw new Error(data.error ?? '答えを作れませんでした。')
+  return { answer: data.answer, box: data.box ?? null }
+}

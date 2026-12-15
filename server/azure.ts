@@ -110,3 +110,38 @@ export async function synthesizeAzure(text: string, voice: string, speed: number
   }
   return { audio: audio.buffer, firstByteMs }
 }
+
+// ---------- 音声認識（声で質問するとき） ----------
+
+/** 1回に聞き取る声の長さの上限（Azure の短い音声用の窓口は 60 秒まで） */
+export const STT_MAX_BYTES = 16000 * 2 * 60 + 44
+
+/**
+ * 声（16kHz・16bit・モノラルの WAV）を文字にする。何も聞き取れなければ空文字。
+ * Azure の短い音声用の窓口を使う（ストリーミングより手軽で、質問くらいの長さなら十分に速い）
+ */
+export async function transcribeAzure(wav: ArrayBuffer, signal?: AbortSignal): Promise<string> {
+  if (!azureConfigured()) throw new AzureUnavailableError(AZURE_NOT_CONFIGURED_MESSAGE)
+  let res: Response
+  try {
+    res = await fetch(
+      `https://${region()}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=ja-JP&format=simple`,
+      {
+        method: 'POST',
+        headers: {
+          'Ocp-Apim-Subscription-Key': key(),
+          'Content-Type': 'audio/wav; codecs=audio/pcm; samplerate=16000',
+          Accept: 'application/json',
+        },
+        body: wav,
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000),
+      },
+    )
+  } catch (e) {
+    if (signal?.aborted) throw e
+    throw new AzureUnavailableError('Azure の音声認識につながりません。')
+  }
+  if (!res.ok) throw new AzureUnavailableError(`Azure で声を聞き取れませんでした（${res.status}）。`)
+  const data = (await res.json()) as { RecognitionStatus?: string; DisplayText?: string }
+  return data.RecognitionStatus === 'Success' ? (data.DisplayText ?? '').trim() : ''
+}

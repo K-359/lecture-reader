@@ -12,6 +12,10 @@ import {
   EXPLAIN_SYSTEM_PROMPT,
   FIGURE_KINDS,
   FIGURES_SCHEMA,
+  ASK_SCHEMA,
+  ASK_SYSTEM_PROMPT,
+  buildAskPrompt,
+  type AskTurn,
   FIGURES_SYSTEM_PROMPT,
   buildFiguresPrompt,
   type ImageSize,
@@ -19,7 +23,7 @@ import {
   type ExplainTarget,
   type ReadUnit,
 } from './prompt.ts'
-import { AzureUnavailableError, listAzureVoices, synthesizeAzure } from './azure.ts'
+import { AzureUnavailableError, listAzureVoices, STT_MAX_BYTES, synthesizeAzure, transcribeAzure } from './azure.ts'
 import { engineName, listStyles, synthesize, VoicevoxUnavailableError, type LocalEngine } from './voicevox.ts'
 
 // 読み取りは書き起こしだけなので、速さを優先して Haiku の思考なしを既定にする
@@ -27,6 +31,8 @@ const model = () => process.env.READER_MODEL ?? 'claude-haiku-5-5'
 const effort = () => (process.env.READER_EFFORT ?? 'low') as 'low' | 'medium' | 'high'
 // Haiku 5.5 で思考を切れるのは effort が high 以下のとき。Opus 5.5 などは切れないので READER_THINKING=on にする
 const thinkingOn = () => process.env.READER_THINKING === 'on'
+// 声での質問に答えるモデル。考えて答える場面なので、別のモデルにしたいときは ASK_MODEL で変える
+const askModel = () => process.env.ASK_MODEL ?? model()
 
 export const hasCredentials = () => Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN)
 export const NO_KEY_MESSAGE = 'APIキーが設定されていません。ANTHROPIC_API_KEY を設定してください。'
@@ -446,5 +452,95 @@ app.post('/api/figures', async (c) => {
   } catch (error) {
     if (c.req.raw.signal.aborted) return c.body(null, 204)
     return c.json(...apiErrorResponse('figures', error))
+  }
+})
+
+// ---------- 声で質問 ----------
+
+/** 声（16kHz・16bit・モノラルの WAV）を文字にする。返事: { text }（聞き取れなければ空文字） */
+app.post('/api/stt', async (c) => {
+  const wav = await c.req.arrayBuffer().catch(() => null)
+  if (!wav || wav.byteLength < 1000 || wav.byteLength > STT_MAX_BYTES) {
+    return c.json({ error: '声を受け取れませんでした。もう一度、質問してください。' }, 400)
+  }
+  const startedAt = Date.now()
+  try {
+    const text = await transcribeAzure(wav, c.req.raw.signal)
+    console.log(`[stt] ${Date.now() - startedAt}ms ${(wav.byteLength / 32000).toFixed(1)}秒 → ${text.length}文字`)
+    return c.json({ text })
+  } catch (error) {
+    if (c.req.raw.signal.aborted) return c.body(null, 204)
+    if (error instanceof AzureUnavailableError) return c.json({ error: error.message }, 503)
+    console.error('[stt] 声の聞き取りに失敗:', error)
+    return c.json({ error: '声を聞き取れませんでした。' }, 502)
+  }
+})
+
+function isAskTurn(t: unknown): t is AskTurn {
+  const o = t as Record<string, unknown> | null
+  return typeof o?.question === 'string' && typeof o.answer === 'string'
+}
+
+/**
+ * ページについての質問に答える。返事: { answer, box }（box は答えが話している場所。ページに対する 0〜1 の割合、なければ null）
+ */
+app.post('/api/ask', async (c) => {
+  const b = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+  const question = typeof b?.question === 'string' ? b.question.trim() : ''
+  if (
+    !b ||
+    typeof b.pageImage !== 'string' ||
+    (b.detailImage !== undefined && typeof b.detailImage !== 'string') ||
+    !isSize(b.pageWidth) ||
+    !isSize(b.pageHeight) ||
+    !question ||
+    question.length > 500
+  ) {
+    return c.json({ error: 'リクエストの形式が正しくありません。' }, 400)
+  }
+  const size = { width: b.pageWidth, height: b.pageHeight }
+  const pageText = typeof b.pageText === 'string' ? b.pageText.slice(0, 4000) : ''
+  const focusText = typeof b.focusText === 'string' ? b.focusText.slice(0, 1500) : ''
+  const history = Array.isArray(b.history) ? b.history.filter(isAskTurn).slice(-4) : []
+  const startedAt = Date.now()
+  try {
+    const response = await client().messages.create(
+      {
+        model: askModel(),
+        max_tokens: 4000,
+        thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
+        output_config: { effort: effort(), format: { type: 'json_schema', schema: ASK_SCHEMA } },
+        system: ASK_SYSTEM_PROMPT,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              imageBlock(b.pageImage),
+              ...(typeof b.detailImage === 'string' ? [imageBlock(b.detailImage)] : []),
+              { type: 'text', text: buildAskPrompt({ size, question, pageText, focusText, history }) },
+            ],
+          },
+        ],
+      },
+      { signal: c.req.raw.signal },
+    )
+    if (response.stop_reason === 'refusal') return c.json({ answer: 'この質問には答えられません。', box: null })
+    const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
+    let parsed: { answer?: unknown; box?: unknown } = {}
+    try {
+      parsed = JSON.parse(json) as { answer?: unknown; box?: unknown }
+    } catch {
+      console.error('[ask] 返事の形が正しくありません:', json.slice(0, 200))
+      return c.json({ error: '答えを作れませんでした。' }, 502)
+    }
+    const answer = typeof parsed.answer === 'string' ? parsed.answer.trim() : ''
+    if (!answer) return c.json({ error: '答えを作れませんでした。' }, 502)
+    console.log(
+      `[ask] ${Date.now() - startedAt}ms model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
+    )
+    return c.json({ answer, box: toBox(parsed.box, size) })
+  } catch (error) {
+    if (c.req.raw.signal.aborted) return c.body(null, 204)
+    return c.json(...apiErrorResponse('ask', error))
   }
 })

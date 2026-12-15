@@ -46,6 +46,21 @@
   gap: 8px;
 }
 
+/* 横に収まらないときは2段にする（段ごとの高さが --bar-h）。2段目はページ送りとメニューで、右に寄せる */
+.edge-bar.two-rows {
+  flex-wrap: wrap;
+  row-gap: 6px;
+  height: calc(var(--bar-h) * 2 - 6px);
+}
+
+.edge-bar.two-rows .edge-group {
+  height: calc(var(--bar-h) - 12px);
+}
+
+.edge-bar.two-rows .edge-group:last-child {
+  margin-left: auto;
+}
+
 .edge-bar .btn {
   flex-shrink: 0;
   height: 100%;
@@ -132,6 +147,18 @@
 
 .btn.stop:not(:disabled) {
   border-color: var(--danger);
+}
+
+/* 声で質問。「質問」「● 送る」「考え中」と文字が変わっても、幅が変わってほかのボタンがずれないようにする */
+.edge-bar .btn.ask {
+  min-width: calc(3.6em + 2 * var(--btn-pad));
+}
+
+/* 録音中は、録音していると遠くからでも分かるよう、赤で塗る */
+.btn.ask.recording {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #000;
 }
 
 .page-count {
