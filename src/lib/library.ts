@@ -7,7 +7,7 @@
  * PDF は中身のハッシュ（SHA-256）で見分ける。名前を変えても同じ PDF なら同じものとして扱う。
  * 保存に失敗しても（容量がいっぱい・プライベートブラウズなど）、アプリはそのまま使えるようにする。
  */
-import type { Explanation, PageInfo } from './api'
+import type { Explanation, LineReading, PageInfo } from './api'
 import type { Box } from './textLayer'
 
 /** 覚えておく PDF の数。古いものから消す */
@@ -137,6 +137,7 @@ export async function rememberExplanation(id: string, page: number, ex: Explanat
 }
 
 type FiguresRecord = { key: string; figures: Box[]; summary?: string }
+type ReadingsRecord = { key: string; readings: LineReading[] }
 
 /**
  * ページの図の範囲と要点。まだ聞いていなければ null（要点を聞く前に覚えたものも、聞き直すので null）。
@@ -145,6 +146,7 @@ type FiguresRecord = { key: string; figures: Box[]; summary?: string }
 export async function savedFigures(id: string, page: number): Promise<PageInfo | null> {
   try {
     const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}:figures`))) as FiguresRecord | undefined
+    // 要点を聞く前に覚えたものは、聞き直す
     return rec && typeof rec.summary === 'string' ? { figures: rec.figures, summary: rec.summary } : null
   } catch {
     return null
@@ -156,5 +158,23 @@ export async function rememberFigures(id: string, page: number, info: PageInfo):
     await done((await store('explanations', 'readwrite')).put({ key: `${id}:${page}:figures`, ...info } satisfies FiguresRecord))
   } catch (e) {
     console.warn('ページの図の範囲を端末に覚えられませんでした', e)
+  }
+}
+
+/** 記号や式を含む行の読み方。まだ聞いていなければ null */
+export async function savedReadings(id: string, page: number): Promise<LineReading[] | null> {
+  try {
+    const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}:speech`))) as ReadingsRecord | undefined
+    return rec?.readings ?? null
+  } catch {
+    return null
+  }
+}
+
+export async function rememberReadings(id: string, page: number, readings: LineReading[]): Promise<void> {
+  try {
+    await done((await store('explanations', 'readwrite')).put({ key: `${id}:${page}:speech`, readings } satisfies ReadingsRecord))
+  } catch (e) {
+    console.warn('行の読み方を端末に覚えられませんでした', e)
   }
 }

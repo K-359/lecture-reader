@@ -8,7 +8,9 @@ import {
   type ExplainSummary,
   type ExplainTarget,
   type Explanation,
+  type LineReading,
 } from './lib/api'
+import { pageReadings, pageReadingsIfReady } from './lib/pageReadings'
 import { startRecording, toWav16k, transcribe, type Recording } from './lib/voiceInput'
 import { LOGIN_REQUIRED_EVENT } from './lib/apiFetch'
 import { captureAround, capturePage, captureRegion } from './lib/capture'
@@ -39,7 +41,7 @@ import {
 } from './lib/speech'
 import { looksLikeCode } from './lib/codeSpeech'
 import { useHoldRepeat } from './lib/useHoldRepeat'
-import { toSpeakable } from './lib/speechText'
+import { needsAiReading, toSpeakable } from './lib/speechText'
 import { anchorOf, locate, readingItems, withOverview, type ReadingItem } from './lib/readingOrder'
 import { pageFigures, pageFiguresIfReady } from './lib/pageFigures'
 import { findTextAt, pageHasText, prefetchText, type Box, type TextHit } from './lib/textLayer'
@@ -79,9 +81,21 @@ function joinSegments(segments: Segment[]) {
   return { parts, joined, starts }
 }
 
-/** 文字のまとまりを読むときの部分（1行ずつ。読んでいる行を光らせる） */
-function hitSegments(hit: TextHit, prefix = ''): Segment[] {
-  const segments: Segment[] = hit.lines.map((line, i) => ({ text: line, box: hit.boxes[i] ?? null }))
+/** AI が直した行の読み方（元の行 → 読み方）。記号や式を含む行だけ入っている */
+type Readings = Map<string, string>
+const NO_READINGS: Readings = new Map()
+const readingsOf = (list: LineReading[] | undefined): Readings =>
+  list ? new Map(list.map((r) => [r.text, r.speech])) : NO_READINGS
+
+/** 押したまとまりの中に、AI に読み方を直してもらう行があれば、それが届くまでこれだけ待つ（届かなければ決まった置き換えで読む） */
+const READINGS_WAIT_MS = 3000
+
+/**
+ * 文字のまとまりを読むときの部分（1行ずつ。読んでいる行を光らせる）。
+ * 記号や式を含む行は、AI が直した読み方があればそれで読む（画面には元の文字を出す）
+ */
+function hitSegments(hit: TextHit, prefix = '', readings: Readings = NO_READINGS): Segment[] {
+  const segments: Segment[] = hit.lines.map((line, i) => ({ text: readings.get(line) ?? line, box: hit.boxes[i] ?? null }))
   if (prefix) segments.unshift({ text: prefix, box: null })
   return segments
 }
@@ -785,14 +799,14 @@ export default function App() {
   }
 
   /** PDF の文字データから取り出したまとまりを読む。読んでいる行を光らせる */
-  const readHit = (hit: TextHit, startedAt: number, prefix = '') => {
+  const readHit = (hit: TextHit, startedAt: number, prefix = '', readings: Readings = NO_READINGS) => {
     setFigure(null)
     setMarker(null)
     setSelection(null)
     setText(displayText(hit.lines))
     setHighlights(hit.boxes)
     setResult({ source: 'pdf', ms: performance.now() - startedAt })
-    sayParts(hitSegments(hit, prefix), startedAt, readOn)
+    sayParts(hitSegments(hit, prefix, readings), startedAt, readOn)
   }
 
   /** 説明した図の、くわしい説明を読む。読んでいる文が話している部品を光らせる */
@@ -834,8 +848,15 @@ export default function App() {
       if (hit) {
         setCursor(pageNumber, hit.boxes[0])
         // 文字化けしていたら、場所はそのままに AI で書き起こす
-        if (hit.garbled) await readByAI(page, x, y, controller, startedAt, { boxes: hit.boxes })
-        else readHit(hit, startedAt)
+        if (hit.garbled) {
+          await readByAI(page, x, y, controller, startedAt, { boxes: hit.boxes })
+          return
+        }
+        // 式や記号を含む行があれば、AI が直した読み方を待つ（そのページで初めてなら、ここで聞く。次からはすぐ）
+        const wait = hit.lines.some(needsAiReading) ? READINGS_WAIT_MS : 0
+        const readings = await pageReadingsIfReady(page, docId, pageNumber, wait)
+        if (controller.signal.aborted) return
+        readHit(hit, startedAt, '', readingsOf(readings))
         return
       }
       // 説明したばかりの図をもう一度押したら、くわしい説明を読む
@@ -1024,7 +1045,10 @@ export default function App() {
       return
     }
     if (item.type === 'text' && !item.garbled) {
-      readHit(item, startedAt, prefix)
+      // 順に読むときは、たいてい読み方はもう届いている（届いていなければ、式の行だけ少し待つ）
+      const readings = await pageReadingsIfReady(p, docId, pageNum, item.lines.some(needsAiReading) ? READINGS_WAIT_MS : 0)
+      if (controller.signal.aborted) return
+      readHit(item, startedAt, prefix, readingsOf(readings))
       return
     }
     try {
@@ -1094,7 +1118,14 @@ export default function App() {
   /** 順に読む場所を覚える。ページを通して読むときは、そのページの図の範囲を今のうちに聞いておく */
   const setCursor = (n: number, box: Box) => {
     cursorRef.current = { pageNumber: n, box }
-    if (autoReadRef.current && doc) void getPage(doc, n).then((p) => prefetchExplanations(p, n)).catch(() => undefined)
+    if (autoReadRef.current && doc) {
+      void getPage(doc, n)
+        .then((p) => {
+          void pageReadings(p, docId, n)
+          return prefetchExplanations(p, n)
+        })
+        .catch(() => undefined)
+    }
   }
 
   /** samePage: ページを通して読むときの「次」。ページの終わりで止まり、次のページへは進まない */
@@ -1137,6 +1168,7 @@ export default function App() {
     }
     cursorRef.current = { pageNumber: n, box: anchorOf(items[index]) }
     void prefetchExplanations(p, n).catch(() => undefined)
+    void pageReadings(p, docId, n)
     if (turned) {
       setSelection(null)
       setPageNumber(n)
@@ -1144,7 +1176,9 @@ export default function App() {
     void readItem(p, n, items[index], turned ? `${n}ページ目です。` : '')
     // ページを通して読むときは、次のまとまりの声を今のうちに作っておく
     const next = items[index + 1]
-    if (autoReadRef.current && dir === 1 && next?.type === 'text' && !next.garbled) prepareParts(hitSegments(next))
+    if (autoReadRef.current && dir === 1 && next?.type === 'text' && !next.garbled) {
+      void pageReadingsIfReady(p, docId, n, 0).then((readings) => prepareParts(hitSegments(next, '', readingsOf(readings))))
+    }
     if (autoReadRef.current && dir === 1 && next?.type === 'overview') prepareParts([{ text: next.text, box: null }])
     // 次が図なら、説明のひとことができしだい、その声も作っておく
     if (autoReadRef.current && dir === 1 && (next?.type === 'figure' || next?.type === 'image')) {

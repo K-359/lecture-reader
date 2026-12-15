@@ -39,8 +39,19 @@ export function toSpeakable(text: string): string {
 }
 
 function proseToSpeakable(text: string): string {
-  let out = text.replace(/[₀-₉]/g, (c) => String(SUBSCRIPT.indexOf(c)))
+  // 「===見出し===」「-----」のような、同じ記号を3つ以上並べた飾りは読まない
+  let out = text.replace(/([=\-~*＝ー－])\1{2,}/g, ' ')
+  out = out.replace(/[₀-₉]/g, (c) => String(SUBSCRIPT.indexOf(c)))
   out = out.replace(/[²³ⁿ]/g, (c) => SUPERSCRIPT[c])
   for (const [re, word] of SYMBOLS) out = out.replace(re, word)
   return out.replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * 決まった置き換えでは読みにくい行か（式・不等号・矢印・飾りの記号などを含む）。こうした行は、ページの画像を見せて
+ * AI に読み方を直してもらう（pageReadings.ts）。プログラムのコードの行は、記号まで名前で読むのでここには入れない
+ */
+export function needsAiReading(line: string): boolean {
+  if (looksLikeCode(line)) return false
+  return /[=<>≦≧≤≥≠±×÷√∑Σ∫∞^→←⇒⇔²³ⁿ₀₁₂₃₄₅₆₇₈₉]|\d\s*[/*]\s*\d|\d\s*[+-]\s*\d/.test(line)
 }

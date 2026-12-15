@@ -93,6 +93,9 @@ export async function explainAt(
 /** ページの図の範囲と、ページの要点のひとこと */
 export type PageInfo = { figures: Box[]; summary: string }
 
+/** 記号や式を含む行の、AI が直した読み方（元の行と、読み方） */
+export type LineReading = { text: string; speech: string }
+
 /**
  * ページの図の範囲（線や矢印で描いた図・グラフ・表・写真など）と、ページの要点のひとことを AI に聞く。
  * 順に読むとき、図をまとめて説明し、タイトルの次に要点を言うのに使う
@@ -110,6 +113,23 @@ export async function findFigures(
   const data = (await res.json().catch(() => ({}))) as { figures?: { box: Box }[]; summary?: string; error?: string }
   if (!res.ok || !Array.isArray(data.figures)) throw new Error(data.error ?? '図の範囲を取れませんでした。')
   return { figures: data.figures.map((f) => f.box), summary: typeof data.summary === 'string' ? data.summary : '' }
+}
+
+/** 記号や式を含む行の読み方を AI に直してもらう。lines は行と、その行のはじめの位置（ページに対する割合） */
+export async function findReadings(
+  image: { pageImage: string; pageWidth: number; pageHeight: number },
+  lines: { text: string; x: number; y: number }[],
+  signal?: AbortSignal,
+): Promise<LineReading[]> {
+  const res = await apiFetch('/api/speech', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...image, lines }),
+    signal,
+  })
+  const data = (await res.json().catch(() => ({}))) as { speech?: LineReading[]; error?: string }
+  if (!res.ok || !Array.isArray(data.speech)) throw new Error(data.error ?? '読み方を作れませんでした。')
+  return data.speech
 }
 
 /** 声での質問のやり取り（同じページで続けて聞いたとき、前の質問を踏まえて答えてもらう） */

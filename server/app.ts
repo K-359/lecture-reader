@@ -13,6 +13,9 @@ import {
   FIGURE_KINDS,
   FIGURES_SCHEMA,
   ASK_SCHEMA,
+  SPEECH_SCHEMA,
+  SPEECH_SYSTEM_PROMPT,
+  buildSpeechPrompt,
   ASK_SYSTEM_PROMPT,
   buildAskPrompt,
   type AskTurn,
@@ -542,5 +545,67 @@ app.post('/api/ask', async (c) => {
   } catch (error) {
     if (c.req.raw.signal.aborted) return c.body(null, 204)
     return c.json(...apiErrorResponse('ask', error))
+  }
+})
+
+// ---------- 記号や式を含む行の読み方 ----------
+
+/**
+ * 記号や式を含む行を、音声合成でそのまま読める日本語に直させる（「(10 + 15) / 3 = 20」→「10たす15を3で割ると、20」）。
+ * 上付き・下付きなど PDF の文字データで崩れる所を確かめられるよう、ページ全体の画像も見せる。
+ * 返事: { speech: [{ text, speech }] }（直せた行だけ）
+ */
+app.post('/api/speech', async (c) => {
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+  if (!body || typeof body.pageImage !== 'string' || !isSize(body.pageWidth) || !isSize(body.pageHeight)) {
+    return c.json({ error: 'リクエストの形式が正しくありません。' }, 400)
+  }
+  const size = { width: body.pageWidth, height: body.pageHeight }
+  // 多すぎるときは先頭から
+  const lines = (Array.isArray(body.lines) ? body.lines : [])
+    .flatMap((l: unknown) => {
+      const o = l as Record<string, unknown> | null
+      return typeof o?.text === 'string' && isUnit(o.x) && isUnit(o.y) ? [{ text: o.text.slice(0, 300), x: o.x, y: o.y }] : []
+    })
+    .slice(0, 60)
+  if (lines.length === 0) return c.json({ speech: [] })
+  const startedAt = Date.now()
+  try {
+    const response = await client().messages.create(
+      {
+        model: model(),
+        max_tokens: 6000,
+        thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
+        output_config: { effort: effort(), format: { type: 'json_schema', schema: SPEECH_SCHEMA } },
+        system: SPEECH_SYSTEM_PROMPT,
+        messages: [
+          { role: 'user', content: [imageBlock(body.pageImage), { type: 'text', text: buildSpeechPrompt(size, lines) }] },
+        ],
+      },
+      { signal: c.req.raw.signal },
+    )
+    if (response.stop_reason === 'refusal') return c.json({ speech: [] })
+    const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
+    let parsed: { lines?: unknown } = {}
+    try {
+      parsed = JSON.parse(json) as { lines?: unknown }
+    } catch {
+      console.error('[speech] 返事の形が正しくありません:', json.slice(0, 200))
+      return c.json({ error: '読み方を作れませんでした。' }, 502)
+    }
+    // 行の番号で、どの行の読み方かを決める（一部の行が抜けていても、ほかの行は使える）
+    const speech = (Array.isArray(parsed.lines) ? parsed.lines : []).flatMap((r: unknown) => {
+      const o = r as Record<string, unknown> | null
+      const line = lines[(typeof o?.line === 'number' ? o.line : 0) - 1]
+      const said = typeof o?.speech === 'string' ? o.speech.trim() : ''
+      return line && said ? [{ text: line.text, speech: said }] : []
+    })
+    console.log(
+      `[speech] ${Date.now() - startedAt}ms ${speech.length}/${lines.length}行 model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
+    )
+    return c.json({ speech })
+  } catch (error) {
+    if (c.req.raw.signal.aborted) return c.body(null, 204)
+    return c.json(...apiErrorResponse('speech', error))
   }
 })
