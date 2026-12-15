@@ -147,3 +147,10 @@ export async function captureRegion(page: PDFPageProxy, box: Box): Promise<Captu
     pageHeight: whole.canvas.height,
   }
 }
+
+/** ページ全体の画像（印なし）。順に読むときに、ページの図の範囲を AI に聞くのに使う */
+export async function capturePage(page: PDFPageProxy): Promise<{ pageImage: string; pageWidth: number; pageHeight: number }> {
+  const src = await hiResCanvas(page)
+  const whole = copyRegion(src, 0, 0, src.width, src.height)
+  return { pageImage: toJpegBase64(whole.canvas), pageWidth: whole.canvas.width, pageHeight: whole.canvas.height }
+}

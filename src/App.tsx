@@ -30,7 +30,8 @@ import {
 import { looksLikeCode } from './lib/codeSpeech'
 import { useHoldRepeat } from './lib/useHoldRepeat'
 import { toSpeakable } from './lib/speechText'
-import { indexNear, indexOfHit, readingItems, type ReadingItem } from './lib/readingOrder'
+import { anchorOf, locate, readingItems, type ReadingItem } from './lib/readingOrder'
+import { pageFigures, pageFiguresIfReady } from './lib/pageFigures'
 import { findTextAt, pageHasText, prefetchText, type Box, type TextHit } from './lib/textLayer'
 import './App.css'
 
@@ -312,7 +313,11 @@ export default function App() {
   /** ドラッグを終えた直後の click は、クリックとして扱わない */
   const suppressClickRef = useRef(false)
   /** ↓↑キーで順に読むときの、今読んでいる場所（ページと、そのページの「読むもの」の何番目か） */
-  const cursorRef = useRef<{ pageNumber: number; index: number } | null>(null)
+  /**
+   * box は読んだまとまりの1行目の範囲（anchorOf）か、押した場所（大きさ 0 の範囲）か、囲んだ範囲。
+   * 図が分かって並びが組み直されても位置で探せるよう、番号ではなく範囲で覚える
+   */
+  const cursorRef = useRef<{ pageNumber: number; box: Box } | null>(null)
   /** ↓↑を続けて押したとき、前の押下の位置が決まってから次を決める */
   const navRef = useRef<Promise<void>>(Promise.resolve())
   /** 読み上げを始めるたび・止めるたびに増やす。古い読み上げの「読み終わった」を見分ける */
@@ -730,9 +735,7 @@ export default function App() {
       const hit = await findTextAt(page, x, y, 'block').catch(() => null)
       if (controller.signal.aborted) return
       if (hit) {
-        const items = await readingItems(page).catch(() => [])
-        const index = indexOfHit(items, hit)
-        cursorRef.current = { pageNumber, index: index >= 0 ? index : indexNear(items, x, y) }
+        setCursor(pageNumber, hit.boxes[0])
         // 文字化けしていたら、場所はそのままに AI で書き起こす
         if (hit.garbled) await readByAI(page, x, y, controller, startedAt, { boxes: hit.boxes })
         else readHit(hit, startedAt)
@@ -744,9 +747,7 @@ export default function App() {
         return
       }
       // ↓を押したら、押した場所の次から読む
-      void readingItems(page).then((items) => {
-        if (!controller.signal.aborted) cursorRef.current = { pageNumber, index: indexNear(items, x, y) }
-      })
+      setCursor(pageNumber, { left: x, top: y, right: x, bottom: y })
       // 文字データのあるページで文字のない場所（図の余白や、貼られた画像の上）を押したときは、図を説明する
       if (await pageHasText(page).catch(() => false)) {
         if (controller.signal.aborted) return
@@ -798,10 +799,7 @@ export default function App() {
     const box = boxFrom(e.currentTarget.getBoundingClientRect(), d.x0, d.y0, e.clientX, e.clientY)
     setSelection(box)
     const { controller, startedAt } = begin()
-    void readingItems(page).then((items) => {
-      const index = indexNear(items, (box.left + box.right) / 2, (box.top + box.bottom) / 2)
-      if (!controller.signal.aborted) cursorRef.current = { pageNumber, index }
-    })
+    setCursor(pageNumber, box)
     try {
       await explain(page, { type: 'rect', ...box }, controller, startedAt)
     } catch (err) {
@@ -843,6 +841,28 @@ export default function App() {
     }
   }
 
+  /**
+   * ページの「読むもの」の並び。図の範囲（AI に聞く）が分かっていれば、図をまとめて1つにする。
+   * wait: 図の範囲が分かるまで待つ。ページの最初のまとまりは待たずに読み始め（たいていタイトル）、
+   * それを読んでいる間に図の範囲を聞いておく。途中で止められたら（別の所を押したなど）null
+   */
+  const itemsOf = async (p: PDFPageProxy, n: number, wait: boolean): Promise<ReadingItem[] | null> => {
+    const gen = speakGenRef.current
+    let figures = await pageFiguresIfReady(p, docId, n)
+    if (!figures && wait) {
+      setStatus({ kind: 'reading' })
+      figures = await pageFigures(p, docId, n)
+      if (gen !== speakGenRef.current) return null
+    }
+    return readingItems(p, figures ?? [])
+  }
+
+  /** 順に読む場所を覚える。ページを通して読むときは、そのページの図の範囲を今のうちに聞いておく */
+  const setCursor = (n: number, box: Box) => {
+    cursorRef.current = { pageNumber: n, box }
+    if (autoReadRef.current && doc) void getPage(doc, n).then((p) => pageFigures(p, docId, n))
+  }
+
   /** samePage: ページを通して読むときの「次」。ページの終わりで止まり、次のページへは進まない */
   const stepNow = async (dir: 1 | -1, samePage = false) => {
     if (!doc) return
@@ -850,12 +870,13 @@ export default function App() {
     if (samePage && (!cur || cur.pageNumber !== pageNumberRef.current)) return
     let n = cur?.pageNumber ?? pageNumberRef.current
     let p = await getPage(doc, n)
-    let items = await readingItems(p)
+    let items = await itemsOf(p, n, Boolean(cur))
+    if (!items) return
     if (items.length === 0) {
       say('このページは順に読めません。読みたい場所を押してください。')
       return
     }
-    let index = cur ? cur.index + dir : dir === 1 ? 0 : items.length - 1
+    let index = cur ? locate(items, cur.box) + dir : dir === 1 ? 0 : items.length - 1
     let turned = false
     // ページの終わりまで来たら、次（前）のページへ進む
     while (index < 0 || index >= items.length) {
@@ -869,7 +890,8 @@ export default function App() {
         return
       }
       p = await getPage(doc, n)
-      items = await readingItems(p)
+      items = await itemsOf(p, n, false)
+      if (!items) return
       turned = true
       if (items.length === 0) {
         cursorRef.current = null
@@ -879,7 +901,7 @@ export default function App() {
       }
       index = dir === 1 ? 0 : items.length - 1
     }
-    cursorRef.current = { pageNumber: n, index }
+    cursorRef.current = { pageNumber: n, box: anchorOf(items[index]) }
     if (turned) {
       setSelection(null)
       setPageNumber(n)

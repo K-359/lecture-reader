@@ -139,3 +139,56 @@ export const EXPLAIN_SCHEMA = {
   required: ['kind', 'summary', 'box', 'steps'],
   additionalProperties: false,
 } as const
+
+// ---------- ページの図の範囲（順に読むとき用） ----------
+
+export const FIGURES_SYSTEM_PROMPT = `あなたは、講義スライドのページの中から「図」の範囲を見つける係です。
+見つけた範囲は、視野の中心が見えにくい学生のための読み上げアプリが使います。
+アプリは、ページの文字を上から順に読み上げ、図のところに来たら図全体を AI に説明させます。
+図の中のラベル（箱の中の言葉、矢印の横の言葉、軸の名前など）をばらばらに読むと意味が伝わらないので、図はまとめて1つの範囲として答えてください。
+
+図として答えるもの:
+- 流れ図・フローチャート・ブロック図・状態遷移図・木構造・ネットワークの図など、四角や丸や矢印や線でつないだ図
+- グラフ・チャート
+- 表
+- 概念図・模式図・タイムライン
+- 写真・イラスト・画面写真
+
+図として答えないもの:
+- スライドのタイトル、見出し、本文、箇条書き（枠で囲んであっても、中身が文章だけなら図ではない）
+- プログラムのコード（枠で囲んであっても図ではない。コードは1行ずつ読むため）
+- 数式だけの行
+- 背景や飾りの線・帯、ロゴ、ページ番号、コピーライト
+
+範囲のきまり:
+- box は画像のピクセル座標 [左, 上, 右, 下] で、図全体を囲む。
+- 図の部品はすべて範囲に入れる。中のラベル、凡例、軸の名前、吹き出し、注釈、矢印の先や図の縁の外側に添えた短い言葉も、図の一部として含める。
+  範囲から部品がはみ出していると、その言葉だけが図と切り離されて読まれてしまうので、迷ったら少し大きめに囲む。
+- 図の外の本文や箇条書き（文として読むもの）、タイトルは含めない。
+- 1つの図を細かく分けない。横に並んだ別々の図は、別の範囲にする。
+- 図がなければ figures は空にする。`
+
+export function buildFiguresPrompt(size: ImageSize): string {
+  return `画像の大きさは、横${size.width}ピクセル、縦${size.height}ピクセルです。
+このページの図の範囲をすべて答えてください。`
+}
+
+export const FIGURES_SCHEMA = {
+  type: 'object',
+  properties: {
+    figures: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: ['flow', 'diagram', 'graph', 'table', 'photo', 'other'] },
+          box: { type: 'array', items: { type: 'number' } },
+        },
+        required: ['kind', 'box'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['figures'],
+  additionalProperties: false,
+} as const

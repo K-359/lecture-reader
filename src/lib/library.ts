@@ -2,11 +2,13 @@
  * 端末（iPad・PC のブラウザ）の中に覚えておくもの。サーバーには送らない。
  * - 最近開いた PDF と、最後に見ていたページ（次に開いたとき、続きから読めるように）
  * - 図の説明（同じ図をもう一度押したら、AI に聞き直さずにすぐ読む）
+ * - ページの図の範囲（順に読むとき、図をまとめて説明するため。AI に聞くのは1ページ1回）
  *
  * PDF は中身のハッシュ（SHA-256）で見分ける。名前を変えても同じ PDF なら同じものとして扱う。
  * 保存に失敗しても（容量がいっぱい・プライベートブラウズなど）、アプリはそのまま使えるようにする。
  */
 import type { Explanation } from './api'
+import type { Box } from './textLayer'
 
 /** 覚えておく PDF の数。古いものから消す */
 const MAX_FILES = 5
@@ -131,5 +133,25 @@ export async function rememberExplanation(id: string, page: number, ex: Explanat
     await done(explanations.put({ key, items } satisfies ExplanationRecord))
   } catch (e) {
     console.warn('図の説明を端末に覚えられませんでした', e)
+  }
+}
+
+type FiguresRecord = { key: string; figures: Box[] }
+
+/** ページの図の範囲。まだ聞いていなければ null。図の説明と同じ置き場所に「:figures」を付けた名前で置く（PDF を消すと一緒に消える） */
+export async function savedFigures(id: string, page: number): Promise<Box[] | null> {
+  try {
+    const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}:figures`))) as FiguresRecord | undefined
+    return rec?.figures ?? null
+  } catch {
+    return null
+  }
+}
+
+export async function rememberFigures(id: string, page: number, figures: Box[]): Promise<void> {
+  try {
+    await done((await store('explanations', 'readwrite')).put({ key: `${id}:${page}:figures`, figures } satisfies FiguresRecord))
+  } catch (e) {
+    console.warn('ページの図の範囲を端末に覚えられませんでした', e)
   }
 }

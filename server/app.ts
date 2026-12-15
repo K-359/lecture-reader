@@ -11,6 +11,9 @@ import {
   EXPLAIN_SCHEMA,
   EXPLAIN_SYSTEM_PROMPT,
   FIGURE_KINDS,
+  FIGURES_SCHEMA,
+  FIGURES_SYSTEM_PROMPT,
+  buildFiguresPrompt,
   type ImageSize,
   SYSTEM_PROMPT,
   type ExplainTarget,
@@ -386,4 +389,61 @@ app.post('/api/explain', async (c) => {
       emit({ type: 'error', error: apiErrorResponse('explain', error)[0].error })
     }
   })
+})
+
+// ---------- ページの図の範囲（順に読むとき用） ----------
+
+/**
+ * ページ全体の画像から、図（線や矢印で描いた図・グラフ・表・写真など）の範囲を答えさせる。
+ * ↓で順に読むとき、図の中のラベルをばらばらに読まず、図をまとめて説明するのに使う。
+ * 返事: { figures: [{ kind, box }] }（box はページに対する 0〜1 の割合）
+ */
+app.post('/api/figures', async (c) => {
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+  if (!body || typeof body.pageImage !== 'string' || !isSize(body.pageWidth) || !isSize(body.pageHeight)) {
+    return c.json({ error: 'リクエストの形式が正しくありません。' }, 400)
+  }
+  const size = { width: body.pageWidth, height: body.pageHeight }
+  const startedAt = Date.now()
+  try {
+    const response = await client().messages.create(
+      {
+        model: model(),
+        max_tokens: 2000,
+        thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
+        output_config: { effort: effort(), format: { type: 'json_schema', schema: FIGURES_SCHEMA } },
+        system: FIGURES_SYSTEM_PROMPT,
+        messages: [
+          {
+            role: 'user',
+            content: [imageBlock(body.pageImage), { type: 'text', text: buildFiguresPrompt(size) }],
+          },
+        ],
+      },
+      { signal: c.req.raw.signal },
+    )
+    if (response.stop_reason === 'refusal') return c.json({ figures: [] })
+    const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
+    let parsed: { figures?: unknown } = {}
+    try {
+      parsed = JSON.parse(json) as { figures?: unknown }
+    } catch {
+      console.error('[figures] 返事の形が正しくありません:', json.slice(0, 200))
+      return c.json({ error: '図の範囲を取れませんでした。' }, 502)
+    }
+    const figures = Array.isArray(parsed.figures)
+      ? parsed.figures.flatMap((f: unknown) => {
+          const o = f as Record<string, unknown> | null
+          const box = toBox(o?.box, size)
+          return box ? [{ kind: typeof o?.kind === 'string' ? o.kind : 'other', box }] : []
+        })
+      : []
+    console.log(
+      `[figures] ${Date.now() - startedAt}ms ${figures.length}個 model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
+    )
+    return c.json({ figures })
+  } catch (error) {
+    if (c.req.raw.signal.aborted) return c.body(null, 204)
+    return c.json(...apiErrorResponse('figures', error))
+  }
 })

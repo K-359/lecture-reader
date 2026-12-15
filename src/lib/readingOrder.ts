@@ -4,16 +4,21 @@ import { textBlocks, type Box, type TextHit } from './textLayer'
 
 /**
  * ↓キーで順に読むための、ページの中の「読むもの」の並び。
- * 文字のまとまりと、貼られた画像（写真や画像の図）を、人が読む順に並べる。
+ * 文字のまとまりと、貼られた画像（写真や画像の図）と、AI が見つけた図（線や矢印で描いた図・グラフ・表など）を、
+ * 人が読む順に並べる。図の中のラベルは図の説明に含まれるので、別には読まない。
  */
 
-export type ReadingItem = ({ type: 'text' } & TextHit & { box: Box }) | { type: 'image'; box: Box }
+export type ReadingItem =
+  | ({ type: 'text' } & TextHit & { box: Box })
+  | { type: 'image'; box: Box }
+  | { type: 'figure'; box: Box }
 
 /** これより狭い空白は、段や行の区切りとみなさない（ページの幅・高さに対する割合） */
 const MIN_GAP = 0.004
 const PAGE_NUMBER = /^\d{1,3}$/
 
-function bounds(boxes: Box[]): Box {
+/** 範囲をすべて囲む範囲 */
+export function bounds(boxes: Box[]): Box {
   return {
     left: Math.min(...boxes.map((b) => b.left)),
     top: Math.min(...boxes.map((b) => b.top)),
@@ -68,23 +73,21 @@ function overlapRatio(a: Box, b: Box): number {
   return (w * h) / ((a.right - a.left) * (a.bottom - a.top))
 }
 
-const cache = new WeakMap<PDFPageProxy, Promise<ReadingItem[]>>()
+type Parts = { text: Extract<ReadingItem, { type: 'text' }>[]; images: Box[]; aspect: number }
 
-async function build(page: PDFPageProxy): Promise<ReadingItem[]> {
+const cache = new WeakMap<PDFPageProxy, Promise<Parts>>()
+
+async function build(page: PDFPageProxy): Promise<Parts> {
   const viewport = page.getViewport({ scale: 1 })
   const [blocks, images] = await Promise.all([textBlocks(page).catch(() => []), findImages(page)])
-  const imageItems: ReadingItem[] = images.map((box) => ({ type: 'image', box }))
-  // 画像の上に重ねて書かれた文字（画像の中のラベルなど）は、画像の説明に含まれるので別には読まない
-  const textItems: ReadingItem[] = blocks
+  const text = blocks
     .map((b) => ({ type: 'text' as const, ...b, box: bounds(b.boxes) }))
-    .filter((t) => !images.some((img) => overlapRatio(t.box, img) > 0.8))
     // ページの下の方にある数字だけのまとまりは、ページ番号なので読まない
     .filter((t) => !(PAGE_NUMBER.test(t.text) && t.box.top > 0.85))
-  return xyCut([...textItems, ...imageItems], viewport.height / viewport.width)
+  return { text, images, aspect: viewport.height / viewport.width }
 }
 
-/** ページの「読むもの」を読む順に並べた一覧 */
-export function readingItems(page: PDFPageProxy): Promise<ReadingItem[]> {
+function parts(page: PDFPageProxy): Promise<Parts> {
   let p = cache.get(page)
   if (!p) {
     p = build(page)
@@ -93,12 +96,61 @@ export function readingItems(page: PDFPageProxy): Promise<ReadingItem[]> {
   return p
 }
 
-/** 押した場所で読んだ文字のまとまりが、一覧の何番目か。見つからなければ、押した場所に一番近いもの */
-export function indexOfHit(items: ReadingItem[], hit: TextHit): number {
-  const first = hit.boxes[0]
-  const same = (a: Box, b: Box) =>
-    Math.abs(a.left - b.left) < 1e-6 && Math.abs(a.top - b.top) < 1e-6 && Math.abs(a.right - b.right) < 1e-6
-  return items.findIndex((it) => it.type === 'text' && it.boxes.some((b) => same(b, first)))
+/**
+ * ページの「読むもの」を読む順に並べた一覧。
+ * figures は AI が見つけた図の範囲（pageFigures.ts）。まだ分からなければ空のまま（文字と貼られた画像だけで並べる）
+ */
+export async function readingItems(page: PDFPageProxy, figures: Box[] = []): Promise<ReadingItem[]> {
+  const { text, images, aspect } = await parts(page)
+  // 図の中にある画像やラベルは、図の説明に含まれるので別には読まない
+  const inFigure = (b: Box) => figures.some((f) => overlapRatio(b, f) > 0.5)
+  const imageItems: ReadingItem[] = images.filter((b) => !inFigure(b)).map((box) => ({ type: 'image', box }))
+  const figureItems: ReadingItem[] = figures.map((box) => ({ type: 'figure', box }))
+  const textItems: ReadingItem[] = text
+    // 画像の上に重ねて書かれた文字（画像の中のラベルなど）も、画像の説明に含まれる
+    .filter((t) => !images.some((img) => overlapRatio(t.box, img) > 0.8))
+    .flatMap((t) => outsideFigures(t, figures))
+  return xyCut([...textItems, ...imageItems, ...figureItems], aspect)
+}
+
+type TextItem = Extract<ReadingItem, { type: 'text' }>
+
+/**
+ * 文字のまとまりから、図の中にある行を除く。図の上の説明文と、表の中の数字が1つのまとまりになっていることがあるので、
+ * まとまりごとではなく1行ずつ見る（まとまりごと除くと、図の上の説明文まで読まなくなる）
+ */
+function outsideFigures(t: TextItem, figures: Box[]): TextItem[] {
+  if (figures.length === 0) return [t]
+  const keep = t.boxes.map((b) => !figures.some((f) => overlapRatio(b, f) > 0.5))
+  if (keep.every(Boolean)) return [t]
+  const boxes = t.boxes.filter((_, i) => keep[i])
+  if (boxes.length === 0) return []
+  const lines = t.lines.filter((_, i) => keep[i])
+  return [{ ...t, text: lines.join(''), lines, boxes, box: bounds(boxes) }]
+}
+
+const sameBox = (a: Box, b: Box) =>
+  Math.abs(a.left - b.left) < 1e-6 &&
+  Math.abs(a.top - b.top) < 1e-6 &&
+  Math.abs(a.right - b.right) < 1e-6 &&
+  Math.abs(a.bottom - b.bottom) < 1e-6
+
+/**
+ * 順に読む場所として覚えておく範囲。文字のまとまりは1行目の範囲にする
+ * （図が分かって図の中の行が除かれても、1行目が残っていれば同じまとまりだと分かるように）
+ */
+export function anchorOf(item: ReadingItem): Box {
+  return item.type === 'text' ? item.boxes[0] : item.box
+}
+
+/**
+ * 前に読んだ（押した）範囲 box（anchorOf）が、一覧の何番目か。
+ * 図が分かって一覧が組み直されても、同じものか、それを含む図か、その上にある一番近いものを返す
+ */
+export function locate(items: ReadingItem[], box: Box): number {
+  const same = items.findIndex((it) => sameBox(it.box, box) || (it.type === 'text' && it.boxes.some((b) => sameBox(b, box))))
+  if (same >= 0) return same
+  return indexNear(items, (box.left + box.right) / 2, (box.top + box.bottom) / 2)
 }
 
 /** 押した場所 (x, y) にある、または上にある一番近い「読むもの」の番号。↓を押したときにその次から読む */

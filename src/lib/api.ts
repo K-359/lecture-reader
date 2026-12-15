@@ -89,3 +89,19 @@ export async function explainAt(
     if (done) throw new Error('図の説明を作れませんでした。')
   }
 }
+
+/** ページの図の範囲（線や矢印で描いた図・グラフ・表・写真など）を AI に聞く。順に読むとき、図をまとめて説明するのに使う */
+export async function findFigures(
+  image: { pageImage: string; pageWidth: number; pageHeight: number },
+  signal?: AbortSignal,
+): Promise<Box[]> {
+  const res = await apiFetch('/api/figures', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(image),
+    signal,
+  })
+  const data = (await res.json().catch(() => ({}))) as { figures?: { box: Box }[]; error?: string }
+  if (!res.ok || !Array.isArray(data.figures)) throw new Error(data.error ?? '図の範囲を取れませんでした。')
+  return data.figures.map((f) => f.box)
+}
