@@ -42,7 +42,8 @@ import {
 import { looksLikeCode } from './lib/codeSpeech'
 import { useHoldRepeat } from './lib/useHoldRepeat'
 import { needsAiReading, toSpeakable } from './lib/speechText'
-import { anchorOf, locate, readingItems, withOverview, type ReadingItem } from './lib/readingOrder'
+import { anchorOf, locate, readingItems, trimToOutsideFigures, withOverview, withRows, type ReadingItem } from './lib/readingOrder'
+import { tableRows, tableRowsIfReady } from './lib/tableRows'
 import { pageFigures, pageFiguresIfReady } from './lib/pageFigures'
 import { findTextAt, pageHasText, prefetchText, type Box, type TextHit } from './lib/textLayer'
 import './App.css'
@@ -53,7 +54,7 @@ type Status =
   | { kind: 'speaking' }
   | { kind: 'error'; message: string }
 
-type Source = 'pdf' | 'ai' | 'figure' | 'overview' | 'answer'
+type Source = 'pdf' | 'ai' | 'figure' | 'overview' | 'answer' | 'table'
 
 /** 説明した図。同じ図をもう一度押すか「くわしく」で steps（くわしい説明）を読む */
 type Figure = {
@@ -852,11 +853,14 @@ export default function App() {
           await readByAI(page, x, y, controller, startedAt, { boxes: hit.boxes })
           return
         }
+        // 図の外を押したときは、図の中の行（表の中の数字など）は読まない（図の範囲が分かっているページだけ）
+        const figures = (await pageFiguresIfReady(page, docId, pageNumber, 0))?.figures ?? []
+        const target = figures.some((f) => inside(f, x, y)) ? hit : trimToOutsideFigures(hit, figures)
         // 式や記号を含む行があれば、AI が直した読み方を待つ（そのページで初めてなら、ここで聞く。次からはすぐ）
-        const wait = hit.lines.some(needsAiReading) ? READINGS_WAIT_MS : 0
+        const wait = target.lines.some(needsAiReading) ? READINGS_WAIT_MS : 0
         const readings = await pageReadingsIfReady(page, docId, pageNumber, wait)
         if (controller.signal.aborted) return
-        readHit(hit, startedAt, '', readingsOf(readings))
+        readHit(target, startedAt, '', readingsOf(readings))
         return
       }
       // 説明したばかりの図をもう一度押したら、くわしい説明を読む
@@ -1034,6 +1038,17 @@ export default function App() {
     const { controller, startedAt } = begin()
     setMarker(null)
     setFigure(null)
+    if (item.type === 'row') {
+      // 表を枠で囲み、読んでいる行を強く光らせる
+      setSelection(null)
+      setHighlights([item.table])
+      setText(item.text)
+      setResult({ source: 'table', ms: performance.now() - startedAt })
+      const segments: Segment[] = [{ text: item.text, box: item.box }]
+      if (prefix) segments.unshift({ text: prefix, box: null })
+      sayParts(segments, startedAt, readOn)
+      return
+    }
     if (item.type === 'overview') {
       setHighlights([])
       setSelection(null)
@@ -1074,7 +1089,12 @@ export default function App() {
    */
   const prefetchExplanations = async (p: PDFPageProxy, n: number) => {
     const id = docId
-    const items = await readingItems(p, (await pageFigures(p, id, n)).figures)
+    const info = await pageFigures(p, id, n)
+    // 表は、1行ずつ読む文も作っておく
+    info.figures.forEach((box, i) => {
+      if (info.kinds[i] === 'table') void tableRows(p, id, n, box)
+    })
+    const items = await readingItems(p, info.figures)
     const saved = id ? await savedExplanations(id, n) : []
     const pending = pendingExplanationsRef.current
     for (const item of items) {
@@ -1102,7 +1122,11 @@ export default function App() {
    * wait: 図の範囲が分かるまで待つ。ページの最初のまとまりは待たずに読み始め（たいていタイトル）、
    * それを読んでいる間に図の範囲を聞いておく。途中で止められたら（別の所を押したなど）null
    */
-  const itemsOf = async (p: PDFPageProxy, n: number, wait: boolean): Promise<ReadingItem[] | null> => {
+  const itemsOf = async (
+    p: PDFPageProxy,
+    n: number,
+    wait: boolean,
+  ): Promise<{ items: ReadingItem[]; tables: Box[] } | null> => {
     const gen = speakGenRef.current
     let info = await pageFiguresIfReady(p, docId, n)
     if (!info && wait) {
@@ -1110,9 +1134,16 @@ export default function App() {
       info = await pageFigures(p, docId, n)
       if (gen !== speakGenRef.current) return null
     }
-    const items = await readingItems(p, info?.figures ?? [])
+    let items = await readingItems(p, info?.figures ?? [])
+    // 表の行が分かっていれば、表のすぐ後ろに入れる（▼ で表の中を1行ずつたどる）
+    const tables = info ? info.figures.filter((_, i) => info.kinds[i] === 'table') : []
+    const withRowsReady = await Promise.all(
+      tables.map(async (box) => ({ box, rows: (await tableRowsIfReady(p, docId, n, box, 0)) ?? [] })),
+    )
+    items = withRows(items, withRowsReady)
     // ページの要点は、タイトルの次に読む（タイトルを読んでいる間に AI から届く）
-    return overviewRef.current && info?.summary ? withOverview(items, info.summary) : items
+    if (overviewRef.current && info?.summary) items = withOverview(items, info.summary)
+    return { items, tables }
   }
 
   /** 順に読む場所を覚える。ページを通して読むときは、そのページの図の範囲を今のうちに聞いておく */
@@ -1135,13 +1166,30 @@ export default function App() {
     if (samePage && (!cur || cur.pageNumber !== pageNumberRef.current)) return
     let n = cur?.pageNumber ?? pageNumberRef.current
     let p = await getPage(doc, n)
-    let items = await itemsOf(p, n, Boolean(cur))
-    if (!items) return
+    let got = await itemsOf(p, n, Boolean(cur))
+    if (!got) return
+    let items = got.items
     if (items.length === 0) {
       say('このページは順に読めません。読みたい場所を押してください。')
       return
     }
+    // 表の上で ▼ を押したら、表の中へ入る。行がまだ分かっていなければ、分かるのを待つ（たいてい先読みで分かっている）
+    if (cur && dir === 1 && !samePage) {
+      const at = locate(items, cur.box)
+      const here = items[at]
+      if (here?.type === 'figure' && got.tables.includes(here.box) && items[at + 1]?.type !== 'row') {
+        const gen = speakGenRef.current
+        setStatus({ kind: 'reading' })
+        await tableRows(p, docId, n, here.box)
+        if (gen !== speakGenRef.current) return
+        got = await itemsOf(p, n, true)
+        if (!got) return
+        items = got.items
+      }
+    }
     let index = cur ? locate(items, cur.box) + dir : dir === 1 ? 0 : items.length - 1
+    // ページを通して読むときは、表の中の行は読まずに表の次へ進む（行が多い表で長く止まらないように）
+    if (samePage) while (items[index]?.type === 'row') index += 1
     let turned = false
     // ページの終わりまで来たら、次（前）のページへ進む
     while (index < 0 || index >= items.length) {
@@ -1155,8 +1203,9 @@ export default function App() {
         return
       }
       p = await getPage(doc, n)
-      items = await itemsOf(p, n, false)
-      if (!items) return
+      got = await itemsOf(p, n, false)
+      if (!got) return
+      items = got.items
       turned = true
       if (items.length === 0) {
         cursorRef.current = null
@@ -1792,7 +1841,9 @@ export default function App() {
                       ? 'ページの要点'
                       : result.source === 'answer'
                         ? '質問への答え'
-                        : 'AIで読み取り'}・{(result.ms / 1000).toFixed(1)}秒
+                        : result.source === 'table'
+                          ? '表の行'
+                          : 'AIで読み取り'}・{(result.ms / 1000).toFixed(1)}秒
                 {voiceMs !== null && `／声まで ${(voiceMs / 1000).toFixed(1)}秒`}
               </span>
             )}

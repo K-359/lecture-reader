@@ -14,6 +14,8 @@ export type ReadingItem =
   | { type: 'figure'; box: Box }
   /** ページの要点のひとこと（AI が作る）。ページの上には場所がないので、範囲はページの外に置く */
   | { type: 'overview'; box: Box; text: string }
+  /** 表の1行（AI が声に出す文にしたもの）。▼ で表の中を1行ずつたどる。table は行が入っている表の範囲 */
+  | { type: 'row'; box: Box; text: string; table: Box }
 
 /** 要点の範囲。ページの外にあるので、押した場所から探すときに見つからない */
 const OVERVIEW_BOX: Box = { left: -1, top: -1, right: -1, bottom: -1 }
@@ -192,4 +194,35 @@ export function indexNear(items: ReadingItem[], x: number, y: number): number {
     if (it.box.top <= y) best = i
   })
   return best
+}
+
+/** 表の行を、その表のすぐ後ろに入れる。rows は表の範囲と、その表の行（行の範囲が分からなければ表の範囲を使う） */
+export function withRows(items: ReadingItem[], tables: { box: Box; rows: { text: string; box: Box | null }[] }[]): ReadingItem[] {
+  if (tables.length === 0) return items
+  return items.flatMap((item) => {
+    const table = item.type === 'figure' ? tables.find((t) => sameBox(t.box, item.box)) : undefined
+    if (!table) return [item]
+    // 行の範囲が分からないときは、表を行の数で上から等分した範囲にする（行ごとに違う範囲にして、どの行か見分けられるように）
+    const n = table.rows.length
+    const h = (table.box.bottom - table.box.top) / n
+    const rows: ReadingItem[] = table.rows.map((r, i) => ({
+      type: 'row',
+      box: r.box ?? { ...table.box, top: table.box.top + h * i, bottom: table.box.top + h * (i + 1) },
+      text: r.text,
+      table: table.box,
+    }))
+    return [item, ...rows]
+  })
+}
+
+/**
+ * 押した場所で見つけた文字のまとまりから、図の中にある行を除く（図の上の説明文と、表の中の数字が
+ * 1つのまとまりになっていることがあるため）。除くと何も残らなければ、そのまま返す
+ */
+export function trimToOutsideFigures(hit: TextHit, figures: Box[]): TextHit {
+  if (figures.length === 0) return hit
+  const keep = hit.boxes.map((b) => !figures.some((f) => overlapRatio(b, f) > 0.5))
+  if (keep.every(Boolean) || !keep.some(Boolean)) return hit
+  const lines = hit.lines.filter((_, i) => keep[i])
+  return { ...hit, text: lines.join(''), lines, boxes: hit.boxes.filter((_, i) => keep[i]) }
 }

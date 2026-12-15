@@ -7,7 +7,7 @@
  * PDF は中身のハッシュ（SHA-256）で見分ける。名前を変えても同じ PDF なら同じものとして扱う。
  * 保存に失敗しても（容量がいっぱい・プライベートブラウズなど）、アプリはそのまま使えるようにする。
  */
-import type { Explanation, LineReading, PageInfo } from './api'
+import type { Explanation, LineReading, PageInfo, TableRow } from './api'
 import type { Box } from './textLayer'
 
 /** 覚えておく PDF の数。古いものから消す */
@@ -136,7 +136,8 @@ export async function rememberExplanation(id: string, page: number, ex: Explanat
   }
 }
 
-type FiguresRecord = { key: string; figures: Box[]; summary?: string }
+type FiguresRecord = { key: string; figures: Box[]; kinds?: string[]; summary?: string }
+type TableRecord = { key: string; rows: TableRow[] }
 type ReadingsRecord = { key: string; readings: LineReading[] }
 
 /**
@@ -146,8 +147,10 @@ type ReadingsRecord = { key: string; readings: LineReading[] }
 export async function savedFigures(id: string, page: number): Promise<PageInfo | null> {
   try {
     const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}:figures`))) as FiguresRecord | undefined
-    // 要点を聞く前に覚えたものは、聞き直す
-    return rec && typeof rec.summary === 'string' ? { figures: rec.figures, summary: rec.summary } : null
+    // 要点や図の種類を聞く前に覚えたものは、聞き直す
+    return rec && typeof rec.summary === 'string' && Array.isArray(rec.kinds)
+      ? { figures: rec.figures, kinds: rec.kinds, summary: rec.summary }
+      : null
   } catch {
     return null
   }
@@ -176,5 +179,23 @@ export async function rememberReadings(id: string, page: number, readings: LineR
     await done((await store('explanations', 'readwrite')).put({ key: `${id}:${page}:speech`, readings } satisfies ReadingsRecord))
   } catch (e) {
     console.warn('行の読み方を端末に覚えられませんでした', e)
+  }
+}
+
+/** 表を1行ずつ読む文。key は表の範囲から作る名前。まだ聞いていなければ null */
+export async function savedTableRows(id: string, page: number, key: string): Promise<TableRow[] | null> {
+  try {
+    const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}:table:${key}`))) as TableRecord | undefined
+    return rec?.rows ?? null
+  } catch {
+    return null
+  }
+}
+
+export async function rememberTableRows(id: string, page: number, key: string, rows: TableRow[]): Promise<void> {
+  try {
+    await done((await store('explanations', 'readwrite')).put({ key: `${id}:${page}:table:${key}`, rows } satisfies TableRecord))
+  } catch (e) {
+    console.warn('表の行を端末に覚えられませんでした', e)
   }
 }

@@ -14,6 +14,8 @@ import {
   FIGURES_SCHEMA,
   ASK_SCHEMA,
   SPEECH_SCHEMA,
+  TABLE_SCHEMA,
+  TABLE_SYSTEM_PROMPT,
   SPEECH_SYSTEM_PROMPT,
   buildSpeechPrompt,
   ASK_SYSTEM_PROMPT,
@@ -607,5 +609,69 @@ app.post('/api/speech', async (c) => {
   } catch (error) {
     if (c.req.raw.signal.aborted) return c.body(null, 204)
     return c.json(...apiErrorResponse('speech', error))
+  }
+})
+
+// ---------- 表を1行ずつ読む ----------
+
+/**
+ * 表を、1行ずつ声に出す文と、その行の範囲にする。順に読むとき、表の中を ▼ で1行ずつたどるのに使う。
+ * 返事: { rows: [{ text, box }] }（box はページに対する 0〜1 の割合。分からなければ null）
+ */
+app.post('/api/table', async (c) => {
+  const b = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+  if (
+    !b ||
+    typeof b.pageImage !== 'string' ||
+    typeof b.detailImage !== 'string' ||
+    !isSize(b.pageWidth) ||
+    !isSize(b.pageHeight)
+  ) {
+    return c.json({ error: 'リクエストの形式が正しくありません。' }, 400)
+  }
+  const size = { width: b.pageWidth, height: b.pageHeight }
+  const startedAt = Date.now()
+  try {
+    const response = await client().messages.create(
+      {
+        model: model(),
+        max_tokens: 8000,
+        thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
+        output_config: { effort: effort(), format: { type: 'json_schema', schema: TABLE_SCHEMA } },
+        system: TABLE_SYSTEM_PROMPT,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              imageBlock(b.pageImage),
+              imageBlock(b.detailImage),
+              { type: 'text', text: `1枚目の画像の大きさは、横${size.width}ピクセル、縦${size.height}ピクセルです。赤い四角の表を、1行ずつ読み上げる文にしてください。` },
+            ],
+          },
+        ],
+      },
+      { signal: c.req.raw.signal },
+    )
+    if (response.stop_reason === 'refusal') return c.json({ rows: [] })
+    const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
+    let parsed: { rows?: unknown } = {}
+    try {
+      parsed = JSON.parse(json) as { rows?: unknown }
+    } catch {
+      console.error('[table] 返事の形が正しくありません:', json.slice(0, 200))
+      return c.json({ error: '表を読めませんでした。' }, 502)
+    }
+    const rows = (Array.isArray(parsed.rows) ? parsed.rows : []).slice(0, 30).flatMap((r: unknown) => {
+      const o = r as Record<string, unknown> | null
+      const text = typeof o?.text === 'string' ? o.text.trim() : ''
+      return text ? [{ text, box: toBox(o?.box, size) }] : []
+    })
+    console.log(
+      `[table] ${Date.now() - startedAt}ms ${rows.length}行 model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
+    )
+    return c.json({ rows })
+  } catch (error) {
+    if (c.req.raw.signal.aborted) return c.body(null, 204)
+    return c.json(...apiErrorResponse('table', error))
   }
 })

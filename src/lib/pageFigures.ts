@@ -13,7 +13,7 @@ import type { PDFPageProxy } from './pdf'
  */
 
 const memory = new WeakMap<PDFPageProxy, Promise<PageInfo>>()
-const NOTHING: PageInfo = { figures: [], summary: '' }
+const NOTHING: PageInfo = { figures: [], kinds: [], summary: '' }
 
 export function pageFigures(page: PDFPageProxy, docId: string | null, pageNumber: number): Promise<PageInfo> {
   let p = memory.get(page)

@@ -90,8 +90,8 @@ export async function explainAt(
   }
 }
 
-/** ページの図の範囲と、ページの要点のひとこと */
-export type PageInfo = { figures: Box[]; summary: string }
+/** ページの図の範囲と、図の種類（figures と同じ並び。表は 'table'）と、ページの要点のひとこと */
+export type PageInfo = { figures: Box[]; kinds: string[]; summary: string }
 
 /** 記号や式を含む行の、AI が直した読み方（元の行と、読み方） */
 export type LineReading = { text: string; speech: string }
@@ -110,9 +110,17 @@ export async function findFigures(
     body: JSON.stringify(image),
     signal,
   })
-  const data = (await res.json().catch(() => ({}))) as { figures?: { box: Box }[]; summary?: string; error?: string }
+  const data = (await res.json().catch(() => ({}))) as {
+    figures?: { box: Box; kind?: string }[]
+    summary?: string
+    error?: string
+  }
   if (!res.ok || !Array.isArray(data.figures)) throw new Error(data.error ?? '図の範囲を取れませんでした。')
-  return { figures: data.figures.map((f) => f.box), summary: typeof data.summary === 'string' ? data.summary : '' }
+  return {
+    figures: data.figures.map((f) => f.box),
+    kinds: data.figures.map((f) => f.kind ?? 'other'),
+    summary: typeof data.summary === 'string' ? data.summary : '',
+  }
 }
 
 /** 記号や式を含む行の読み方を AI に直してもらう。lines は行と、その行のはじめの位置（ページに対する割合） */
@@ -158,4 +166,20 @@ export async function askAbout(
   const data = (await res.json().catch(() => ({}))) as { answer?: string; box?: Box | null; error?: string }
   if (!res.ok || typeof data.answer !== 'string') throw new Error(data.error ?? '答えを作れませんでした。')
   return { answer: data.answer, box: data.box ?? null }
+}
+
+/** 表の1行（声に出す文と、その行の範囲。範囲が分からなければ null） */
+export type TableRow = { text: string; box: Box | null }
+
+/** 表を1行ずつ声に出す文にしてもらう。images は表の範囲を囲んだページ全体と、表の拡大 */
+export async function findTableRows(images: CapturedImages, signal?: AbortSignal): Promise<TableRow[]> {
+  const res = await apiFetch('/api/table', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(images),
+    signal,
+  })
+  const data = (await res.json().catch(() => ({}))) as { rows?: TableRow[]; error?: string }
+  if (!res.ok || !Array.isArray(data.rows)) throw new Error(data.error ?? '表を読めませんでした。')
+  return data.rows
 }
