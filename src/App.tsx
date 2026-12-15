@@ -251,6 +251,8 @@ export default function App() {
   )
   /** ページを通して読む：1つ読み終えたら、止めるかページの終わりまで、同じページの次のまとまりを続けて読む */
   const [autoRead, setAutoRead] = useState(() => localStorage.getItem('autoRead') === 'on')
+  /** ページを通して読むとき、図は「ひとこと」のあと「くわしく」まで読んでから次へ進む */
+  const [autoDetail, setAutoDetail] = useState(() => localStorage.getItem('autoDetail') === 'on')
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   const [text, setText] = useState('')
   /** saved: 端末に覚えてあった図の説明を使った */
@@ -323,9 +325,11 @@ export default function App() {
   /** 読み上げを始めるたび・止めるたびに増やす。古い読み上げの「読み終わった」を見分ける */
   const speakGenRef = useRef(0)
   const autoReadRef = useRef(autoRead)
+  const autoDetailRef = useRef(autoDetail)
   useEffect(() => {
     autoReadRef.current = autoRead
-  }, [autoRead])
+    autoDetailRef.current = autoDetail
+  }, [autoRead, autoDetail])
   const pageNumberRef = useRef(pageNumber)
   useEffect(() => {
     pageNumberRef.current = pageNumber
@@ -336,6 +340,7 @@ export default function App() {
   useEffect(() => localStorage.setItem('zoomOutSec', String(zoomOutSec)), [zoomOutSec])
   useEffect(() => localStorage.setItem('cameraMax', String(cameraMax)), [cameraMax])
   useEffect(() => localStorage.setItem('autoRead', autoRead ? 'on' : 'off'), [autoRead])
+  useEffect(() => localStorage.setItem('autoDetail', autoDetail ? 'on' : 'off'), [autoDetail])
   useEffect(() => localStorage.setItem('engine', engine), [engine])
   useEffect(() => localStorage.setItem('speaker', String(speaker)), [speaker])
   useEffect(() => localStorage.setItem('aivisSpeaker', String(aivisSpeaker)), [aivisSpeaker])
@@ -636,6 +641,27 @@ export default function App() {
     const id = docId
     let spoken = false
     let saved = false
+    // くわしい説明は、ひとことを読み始めたあとに届くことがあるので、届くのを待てるようにしておく
+    let detailReady: (f: Figure | null) => void = () => undefined
+    const detail = new Promise<Figure | null>((resolve) => (detailReady = resolve))
+    /**
+     * ひとことを読み終えたら。ページを通して読んでいて「図はくわしく読む」なら、くわしい説明を読んでから次へ進む
+     * （くわしい説明はひとことと同じ1回の問い合わせで届くので、AI への問い合わせは増えない）
+     */
+    const afterSummary = () => {
+      if (!autoReadRef.current || !autoDetailRef.current) {
+        readOn()
+        return
+      }
+      const gen = speakGenRef.current
+      // くわしい説明が届くまで、引きに戻らずに待つ
+      setStatus({ kind: 'reading' })
+      void detail.then((f) => {
+        if (gen !== speakGenRef.current) return
+        if (f) showDetail(f)
+        else readOn()
+      })
+    }
     const showSummary = (ex: ExplainSummary) => {
       if (controller.signal.aborted || spoken) return
       spoken = true
@@ -646,7 +672,7 @@ export default function App() {
       setResult({ source: 'figure', ms: performance.now() - startedAt, saved })
       const segments: Segment[] = [{ text: ex.summary, box: null }]
       if (opts.prefix) segments.unshift({ text: opts.prefix, box: null })
-      sayParts(segments, startedAt, readOn)
+      sayParts(segments, startedAt, afterSummary)
     }
     // 同じ図を前に説明していれば、AI に聞き直さずにすぐ読む（速く、料金もかからず、説明の範囲も毎回同じになる）
     const hit = id ? findSaved(await savedExplanations(id, pageNum), target) : undefined
@@ -657,16 +683,23 @@ export default function App() {
       ex = hit
     } else {
       const images = target.type === 'point' ? await captureAround(p, target.x, target.y) : await captureRegion(p, target)
-      ex = await explainAt(images, target, controller.signal, showSummary)
+      try {
+        ex = await explainAt(images, target, controller.signal, showSummary)
+      } catch (err) {
+        // ひとことは読めたのに、くわしい説明の途中で失敗したときは、くわしい説明なしで次へ進む
+        detailReady(null)
+        throw err
+      }
       if (controller.signal.aborted) return
       if (id && ex.steps.length > 0) void rememberExplanation(id, pageNum, ex)
     }
     showSummary(ex)
-    setFigure(
+    const f: Figure | null =
       ex.steps.length > 0
         ? { pageNumber: pageNum, box: ex.bbox, summary: ex.summary, steps: ex.steps, showing: 'summary' }
-        : null,
-    )
+        : null
+    setFigure(f)
+    detailReady(f)
   }
 
   /** AI（VLM）で (x, y) の文字を書き起こして読む。スキャンした PDF や、文字化けしているとき */
@@ -1241,6 +1274,17 @@ export default function App() {
               onClick={() => setAutoRead((on) => !on)}
             >
               ページを通して読む
+            </button>
+          )}
+          {doc && autoRead && (
+            <button
+              type="button"
+              className={`btn toggle ${autoDetail ? 'on' : ''}`}
+              aria-pressed={autoDetail}
+              title="ページを通して読むとき、図は「ひとこと」のあと「くわしく」まで読んでから次へ進みます"
+              onClick={() => setAutoDetail((on) => !on)}
+            >
+              図はくわしく読む
             </button>
           )}
           {doc && autoZoom && (

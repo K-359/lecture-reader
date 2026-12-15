@@ -16,6 +16,9 @@ export type ReadingItem =
 /** これより狭い空白は、段や行の区切りとみなさない（ページの幅・高さに対する割合） */
 const MIN_GAP = 0.004
 const PAGE_NUMBER = /^\d{1,3}$/
+/** 図の縁からこの距離（ページの幅に対する割合）までにある短い行は、図のラベルとみなす */
+const LABEL_MARGIN = 0.025
+const LABEL_MAX_CHARS = 15
 
 /** 範囲をすべて囲む範囲 */
 export function bounds(boxes: Box[]): Box {
@@ -109,7 +112,7 @@ export async function readingItems(page: PDFPageProxy, figures: Box[] = []): Pro
   const textItems: ReadingItem[] = text
     // 画像の上に重ねて書かれた文字（画像の中のラベルなど）も、画像の説明に含まれる
     .filter((t) => !images.some((img) => overlapRatio(t.box, img) > 0.8))
-    .flatMap((t) => outsideFigures(t, figures))
+    .flatMap((t) => outsideFigures(t, figures, aspect))
   return xyCut([...textItems, ...imageItems, ...figureItems], aspect)
 }
 
@@ -119,8 +122,19 @@ type TextItem = Extract<ReadingItem, { type: 'text' }>
  * 文字のまとまりから、図の中にある行を除く。図の上の説明文と、表の中の数字が1つのまとまりになっていることがあるので、
  * まとまりごとではなく1行ずつ見る（まとまりごと除くと、図の上の説明文まで読まなくなる）
  */
-function outsideFigures(t: TextItem, figures: Box[]): TextItem[] {
+function outsideFigures(t: TextItem, figures: Box[], aspect: number): TextItem[] {
   if (figures.length === 0) return [t]
+  // AI が答える図の範囲は少しきついことがあり、図の縁のすぐ外にある短いラベル（「プロセス1」など）がこぼれる。
+  // 1〜2行の短いまとまりは、図の縁から少し外までにかかっていれば、図のラベルとみなす
+  // （長い行は図の外の本文、3行以上のまとまりはコードや箇条書きなので、そのまま読む）
+  const loose = figures.map((f) => ({
+    left: f.left - LABEL_MARGIN,
+    right: f.right + LABEL_MARGIN,
+    top: f.top - LABEL_MARGIN / aspect,
+    bottom: f.bottom + LABEL_MARGIN / aspect,
+  }))
+  const label = t.lines.length <= 2 && t.lines.every((l) => l.length <= LABEL_MAX_CHARS)
+  if (label && t.boxes.some((b) => loose.some((f) => overlapRatio(b, f) > 0))) return []
   const keep = t.boxes.map((b) => !figures.some((f) => overlapRatio(b, f) > 0.5))
   if (keep.every(Boolean)) return [t]
   const boxes = t.boxes.filter((_, i) => keep[i])
