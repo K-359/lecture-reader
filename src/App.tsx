@@ -175,8 +175,13 @@ const CAMERA_MAX_LIMIT = 3
 const MAX_CANVAS_PIXELS = 12_000_000
 /** 読んでいる範囲が、枠のこの割合を占めるくらいまで寄る */
 const CAMERA_FILL = 0.85
-/** 範囲が枠の縁からこれより内側に見えていれば、カメラは動かさない */
+/** 範囲がこれより縁に寄って見えていたら、カメラを動かす（縁に近すぎると見落とすため） */
 const CAMERA_MARGIN = 0.06
+/**
+ * 読む所は、枠の真ん中に来るように動かす。ただし真ん中からのずれが枠のこの割合より小さければ動かさない
+ * （同じ行の中で少し移っただけで画面が揺れると疲れるため）
+ */
+const CAMERA_CENTER_SLACK = 0.1
 /** 寄る・戻るのにかける時間（秒）。「寄る」「戻る」の調節つまみで変えられる */
 const CAMERA_SEC_MIN = 0.2
 const CAMERA_SEC_MAX = 2
@@ -199,14 +204,26 @@ function cameraFor(b: Box, max: number): Camera {
   return { scale, x: clamp(0.5 - (scale * (b.left + b.right)) / 2), y: clamp(0.5 - (scale * (b.top + b.bottom)) / 2) }
 }
 
-/** 今のカメラで、範囲 b が枠の縁から少し内側に見えているか */
-function cameraShows(cam: Camera, b: Box): boolean {
-  const at = (offset: number, v: number) => offset + cam.scale * v
+/**
+ * 今のカメラ cam のままでよいか。範囲 b が縁から少し内側に見えていて、
+ * 寄せたい位置 next（ふつうは真ん中。ページの端では外を見せない所まで）とのずれも小さく、寄り具合もほぼ同じなら動かさない
+ */
+function cameraKeeps(cam: Camera, next: Camera, b: Box): boolean {
+  const at = (offset: number, scale: number, v: number) => offset + scale * v
+  const cx = (b.left + b.right) / 2
+  const cy = (b.top + b.bottom) / 2
+  // もう寄せたい位置にいる（ページの端で、これ以上は寄せられないときも）
+  if (Math.abs(cam.x - next.x) < 1e-3 && Math.abs(cam.y - next.y) < 1e-3 && Math.abs(cam.scale - next.scale) < 1e-3) {
+    return true
+  }
   return (
-    at(cam.x, b.left) >= CAMERA_MARGIN &&
-    at(cam.x, b.right) <= 1 - CAMERA_MARGIN &&
-    at(cam.y, b.top) >= CAMERA_MARGIN &&
-    at(cam.y, b.bottom) <= 1 - CAMERA_MARGIN
+    at(cam.x, cam.scale, b.left) >= CAMERA_MARGIN &&
+    at(cam.x, cam.scale, b.right) <= 1 - CAMERA_MARGIN &&
+    at(cam.y, cam.scale, b.top) >= CAMERA_MARGIN &&
+    at(cam.y, cam.scale, b.bottom) <= 1 - CAMERA_MARGIN &&
+    Math.abs(at(cam.x, cam.scale, cx) - at(next.x, next.scale, cx)) < CAMERA_CENTER_SLACK &&
+    Math.abs(at(cam.y, cam.scale, cy) - at(next.y, next.scale, cy)) < CAMERA_CENTER_SLACK &&
+    Math.abs(cam.scale - next.scale) < 0.12
   )
 }
 
@@ -1325,8 +1342,8 @@ export default function App() {
     }
     const next = cameraFor(focus, cameraMax)
     const current = cameraRef.current
-    // 次の行が今の画面の中に見えていて、寄り具合もほぼ同じなら動かさない（細かく動くと酔うため）
-    if (cameraShows(current, focus) && Math.abs(current.scale - next.scale) < 0.12) return
+    // 次の行がもう真ん中近くに見えていて、寄り具合もほぼ同じなら動かさない（細かく動くと酔うため）
+    if (cameraKeeps(current, next, focus)) return
     move(next, zoomInSec)
   }, [focus, cameraOn, cameraMax, zoomInSec, zoomOutSec, readingNext, handEnd])
 
@@ -1619,22 +1636,43 @@ export default function App() {
     const areaTop = v.top + viewer.clientTop + (parseFloat(cs.paddingTop) || 0)
     const areaWidth = viewer.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0)
     const areaHeight = viewer.clientHeight - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0)
-    // 横・縦それぞれ、縁から少し内側に収まっていれば 0、はみ出していれば真ん中に来るまでの移動量
-    // （画面より大きいときは、始まり（左・上）が縁の少し内側に来るまで）
-    const shift = (start: number, size: number, areaStart: number, areaSize: number) => {
-      const margin = areaSize * CAMERA_MARGIN
-      const end = start + size
-      if (start >= areaStart + margin && end <= areaStart + areaSize - margin) return 0
-      if (size > areaSize - 2 * margin) return start - (areaStart + margin)
-      return start + size / 2 - (areaStart + areaSize / 2)
-    }
-    const dx = shift(r.left + target.left * r.width, (target.right - target.left) * r.width, areaLeft, areaWidth)
-    const dy = shift(r.top + target.top * r.height, (target.bottom - target.top) * r.height, areaTop, areaHeight)
+    // 横・縦それぞれ、読む所が真ん中に来るスクロール位置（画面より大きいときは、始まり（左・上）が縁の少し内側に来る位置）。
+    // ページの端ではそれ以上スクロールできないので、行ける所まで。
+    // もう縁から少し内側に見えていて、その位置とのずれも小さければ、今のまま
     const clampTo = (value: number, max: number) => Math.min(Math.max(0, max), Math.max(0, value))
-    const toLeft = clampTo(viewer.scrollLeft + dx, viewer.scrollWidth - viewer.clientWidth)
-    const toTop = clampTo(viewer.scrollTop + dy, viewer.scrollHeight - viewer.clientHeight)
+    const scrollFor = (
+      from: number,
+      maxScroll: number,
+      start: number,
+      size: number,
+      areaStart: number,
+      areaSize: number,
+    ) => {
+      const margin = areaSize * CAMERA_MARGIN
+      const shift =
+        size > areaSize - 2 * margin ? start - (areaStart + margin) : start + size / 2 - (areaStart + areaSize / 2)
+      const to = clampTo(from + shift, maxScroll)
+      const inside = start >= areaStart + margin && start + size <= areaStart + areaSize - margin
+      return inside && Math.abs(to - from) < areaSize * CAMERA_CENTER_SLACK ? from : to
+    }
     const fromLeft = viewer.scrollLeft
     const fromTop = viewer.scrollTop
+    const toLeft = scrollFor(
+      fromLeft,
+      viewer.scrollWidth - viewer.clientWidth,
+      r.left + target.left * r.width,
+      (target.right - target.left) * r.width,
+      areaLeft,
+      areaWidth,
+    )
+    const toTop = scrollFor(
+      fromTop,
+      viewer.scrollHeight - viewer.clientHeight,
+      r.top + target.top * r.height,
+      (target.bottom - target.top) * r.height,
+      areaTop,
+      areaHeight,
+    )
     if (Math.abs(toLeft - fromLeft) < 1 && Math.abs(toTop - fromTop) < 1) return
     followStopRef.current?.()
     if (prefersReducedMotion()) {
