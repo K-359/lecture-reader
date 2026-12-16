@@ -1423,7 +1423,8 @@ export default function App() {
       preview()
     }
 
-    const end = () => {
+    /** shift: 置いたあとにさらにスクロールする量（自動で寄った所から、2本指のスクロールで動かし始めたとき） */
+    const end = (shift = { dx: 0, dy: 0 }) => {
       const p = pinchRef.current
       pinchRef.current = null
       if (!p) return
@@ -1434,11 +1435,11 @@ export default function App() {
       const t = pinchTarget(p, next / p.shown0)
       if (Math.abs(next - p.zoom0) < 0.01) {
         if (pageRef.current) pageRef.current.style.transform = ''
-        viewer.scrollLeft += p.base.left - t.left
-        viewer.scrollTop += p.base.top - t.top
+        viewer.scrollLeft += p.base.left - t.left + shift.dx
+        viewer.scrollTop += p.base.top - t.top + shift.dy
         return
       }
-      pendingScrollRef.current = { left: t.left, top: t.top }
+      pendingScrollRef.current = { left: t.left - shift.dx, top: t.top - shift.dy }
       setZoom(next)
     }
 
@@ -1498,7 +1499,10 @@ export default function App() {
     const onWheel = (e: WheelEvent) => {
       followStopRef.current?.()
       touched()
-      if (!e.ctrlKey) return
+      if (!e.ctrlKey) {
+        scrollFromCamera(e)
+        return
+      }
       e.preventDefault()
       if (!pinchRef.current) begin('wheel', e.clientX, e.clientY)
       const p = pinchRef.current
@@ -1507,6 +1511,23 @@ export default function App() {
       preview()
       window.clearTimeout(wheelTimer)
       wheelTimer = window.setTimeout(end, 250)
+    }
+
+    /**
+     * 自動で寄っている（カメラで拡大している）ときの2本指のスクロールやマウスのホイール。
+     * カメラの拡大は見た目だけで、ページはスクロールできる大きさになっていないので、そのままでは動かない。
+     * 見えている大きさのまま自分で拡大した状態に切り替えて（ピンチを始めてすぐ終えるのと同じ）、その分スクロールする
+     */
+    const scrollFromCamera = (e: WheelEvent) => {
+      const el = pageRef.current
+      const zoomEl = el?.querySelector<HTMLElement>('.page-zoom')
+      if (pinchRef.current || !el || !zoomEl) return
+      const scrollable = viewer.scrollWidth > viewer.clientWidth + 1 || viewer.scrollHeight > viewer.clientHeight + 1
+      if (scrollable || zoomEl.getBoundingClientRect().width <= el.getBoundingClientRect().width + 0.5) return
+      e.preventDefault()
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? viewer.clientHeight : 1
+      begin('wheel', e.clientX, e.clientY)
+      end({ dx: e.deltaX * unit, dy: e.deltaY * unit })
     }
 
     const opts = { passive: false }
