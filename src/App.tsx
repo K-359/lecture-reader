@@ -232,8 +232,15 @@ type Pinch = {
   zoom0: number
   /** つまみ始めからの拡大の倍率 */
   scale: number
-  /** つまみ始めたときのページの位置と大きさ */
+  /**
+   * つまみ始めたときに見えていたページの位置と大きさ。カメラで寄っていたときは、寄って大きく見えていた大きさ
+   * （枠からはみ出た分も含む）
+   */
   page: { left: number; top: number; width: number; height: number }
+  /** つまみ始めたときのページの枠（.page）の位置と大きさ。ピンチ中はこの枠を CSS で動かして見せる */
+  base: { left: number; top: number; width: number; height: number }
+  /** つまみ始めたときに見えていた拡大率（ピンチの拡大率 × カメラの寄り） */
+  shown0: number
   /** ページを置ける範囲（PDF の表示領域の、余白を除いた内側） */
   area: { left: number; top: number; right: number; bottom: number }
 }
@@ -347,6 +354,18 @@ export default function App() {
   const pageRef = useRef<HTMLDivElement>(null)
   const zoomRef = useRef(zoom)
   const pinchRef = useRef<Pinch | null>(null)
+  /**
+   * 自分でピンチやスクロールをして見え方を変えたときに読んでいたまとまり（speakGenRef の番号）。
+   * そのまとまりを読んでいる間は、カメラで寄り直したり、読んでいる所へスクロールしたりしない
+   * （自分で合わせた見え方を、すぐに戻されないように）。次のまとまりへ進んだら、また合わせる
+   */
+  const handGenRef = useRef<number | null>(null)
+  /** 拡大しているときに、読んでいる所までスクロールしていく動きを止める関数 */
+  const followStopRef = useRef<(() => void) | null>(null)
+  /** 画面に触れている指の本数（指で動かしている間は、読んでいる所へのスクロールを始めない） */
+  const touchCountRef = useRef(0)
+  /** 「寄る」の秒数（読んでいる所へスクロールしていく速さにも使う） */
+  const zoomInSecRef = useRef(CAMERA_SEC_DEFAULT)
   /** ピンチを終えて拡大率を変えたあと、つまんだ場所が指の下に来るようにスクロールする */
   const pendingScrollRef = useRef<{ left: number; top: number } | null>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -386,7 +405,10 @@ export default function App() {
   }, [pageNumber])
 
   useEffect(() => localStorage.setItem('rate', String(rate)), [rate])
-  useEffect(() => localStorage.setItem('zoomInSec', String(zoomInSec)), [zoomInSec])
+  useEffect(() => {
+    localStorage.setItem('zoomInSec', String(zoomInSec))
+    zoomInSecRef.current = zoomInSec
+  }, [zoomInSec])
   useEffect(() => localStorage.setItem('zoomOutSec', String(zoomOutSec)), [zoomOutSec])
   useEffect(() => localStorage.setItem('cameraMax', String(cameraMax)), [cameraMax])
   useEffect(() => localStorage.setItem('autoRead', autoRead ? 'on' : 'off'), [autoRead])
@@ -1263,10 +1285,15 @@ export default function App() {
       setCameraSec(sec)
       setCamera(next)
     }
+    // ピンチの途中は、カメラを動かさない
+    if (pinchRef.current) return
     if (!cameraOn) {
       move(CAMERA_HOME, zoomOutSec)
       return
     }
+    // 自分で見え方を合わせたまとまりを読んでいる間も、カメラを動かさない
+    if (handGenRef.current === speakGenRef.current) return
+    handGenRef.current = null
     if (!focus) {
       if (!readingNext) move(CAMERA_HOME, zoomOutSec)
       return
@@ -1299,16 +1326,31 @@ export default function App() {
       const p = pinchRef.current
       const el = pageRef.current
       if (!p || !el) return
-      const s = clampZoom(p.zoom0 * p.scale) / p.zoom0
-      const t = pinchTarget(p, s)
+      const t = pinchTarget(p, clampZoom(p.shown0 * p.scale) / p.shown0)
       el.style.transformOrigin = '0 0'
-      el.style.transform = `translate(${t.left - p.page.left}px, ${t.top - p.page.top}px) scale(${s})`
+      // 枠の幅はピンチの途中でも変わることがある（拡大してスクロールバーが出たとき）ので、今の幅から倍率を出す
+      el.style.transform = `translate(${t.left - p.base.left}px, ${t.top - p.base.top}px) scale(${t.width / (el.offsetWidth || p.base.width)})`
     }
 
     const begin = (source: Pinch['source'], x: number, y: number) => {
       const el = pageRef.current
       if (!el) return
-      const r = el.getBoundingClientRect()
+      followStopRef.current?.()
+      const base = el.getBoundingClientRect()
+      // カメラで寄っていたら、寄って見えていた大きさのままピンチを始める。カメラの寄りはすぐ外し、
+      // 同じ見え方をページの枠の拡大で作る（指を離したあとにカメラが引いて、見ていた所がずれないように）
+      const zoomEl = el.querySelector<HTMLElement>('.page-zoom')
+      const r = zoomEl?.getBoundingClientRect() ?? base
+      if (zoomEl) {
+        zoomEl.style.transitionDuration = '0s'
+        zoomEl.style.transform = 'translate(0%, 0%) scale(1)'
+        // 寄る・戻る途中の動きも止める（秒数を 0 にしても、動いている途中の動きは止まらない）
+        for (const a of zoomEl.getAnimations()) a.cancel()
+        cameraRef.current = CAMERA_HOME
+        setCameraSec(0)
+        setCamera(CAMERA_HOME)
+      }
+      handGenRef.current = speakGenRef.current
       const v = viewer.getBoundingClientRect()
       const cs = getComputedStyle(viewer)
       const padX = parseFloat(cs.paddingLeft) || 0
@@ -1322,8 +1364,10 @@ export default function App() {
         fx: Math.min(1, Math.max(0, (x - r.left) / r.width)),
         fy: Math.min(1, Math.max(0, (y - r.top) / r.height)),
         zoom0: zoomRef.current,
+        shown0: zoomRef.current * (r.width / base.width),
         scale: 1,
         page: { left: r.left, top: r.top, width: r.width, height: r.height },
+        base: { left: base.left, top: base.top, width: base.width, height: base.height },
         area: {
           left: innerLeft + padX,
           top: innerTop + padY,
@@ -1334,20 +1378,23 @@ export default function App() {
       if (dragRef.current?.active) setSelection(null)
       dragRef.current = null
       suppressClickRef.current = true
+      preview()
     }
 
     const end = () => {
       const p = pinchRef.current
       pinchRef.current = null
       if (!p) return
-      let next = clampZoom(p.zoom0 * p.scale)
+      // ピンチの間に次のまとまりへ進んでいたら、そのまとまりも自分で合わせた見え方のままにする
+      handGenRef.current = speakGenRef.current
+      let next = clampZoom(p.shown0 * p.scale)
       if (Math.abs(next - 1) < ZOOM_SNAP) next = 1
       // 指を離した時点で見えていた位置に、ページを置く（拡大率が同じでも、2本指で動かした分はスクロールに変える）
-      const t = pinchTarget(p, next / p.zoom0)
+      const t = pinchTarget(p, next / p.shown0)
       if (Math.abs(next - p.zoom0) < 0.01) {
         if (pageRef.current) pageRef.current.style.transform = ''
-        viewer.scrollLeft += p.page.left - t.left
-        viewer.scrollTop += p.page.top - t.top
+        viewer.scrollLeft += p.base.left - t.left
+        viewer.scrollTop += p.base.top - t.top
         return
       }
       pendingScrollRef.current = { left: t.left, top: t.top }
@@ -1361,6 +1408,10 @@ export default function App() {
     })
     let d0 = 1
     const onTouchStart = (e: TouchEvent) => {
+      // 指で触れたら、読んでいる所へのスクロールをやめる（指の動きとぶつからないように）
+      touchCountRef.current = e.touches.length
+      followStopRef.current?.()
+      handGenRef.current = speakGenRef.current
       if (e.touches.length !== 2) return
       if (e.cancelable) e.preventDefault()
       const f = twoFingers(e.touches)
@@ -1378,6 +1429,7 @@ export default function App() {
       preview()
     }
     const onTouchEnd = (e: TouchEvent) => {
+      touchCountRef.current = e.touches.length
       if (pinchRef.current?.source === 'touch' && e.touches.length < 2) end()
     }
 
@@ -1402,12 +1454,14 @@ export default function App() {
 
     let wheelTimer = 0
     const onWheel = (e: WheelEvent) => {
+      followStopRef.current?.()
+      handGenRef.current = speakGenRef.current
       if (!e.ctrlKey) return
       e.preventDefault()
       if (!pinchRef.current) begin('wheel', e.clientX, e.clientY)
       const p = pinchRef.current
       if (p?.source !== 'wheel') return
-      p.scale = Math.min(ZOOM_MAX / p.zoom0, Math.max(ZOOM_MIN / p.zoom0, p.scale * Math.exp(-e.deltaY * 0.01)))
+      p.scale = Math.min(ZOOM_MAX / p.shown0, Math.max(ZOOM_MIN / p.shown0, p.scale * Math.exp(-e.deltaY * 0.01)))
       preview()
       window.clearTimeout(wheelTimer)
       wheelTimer = window.setTimeout(end, 250)
@@ -1422,7 +1476,14 @@ export default function App() {
     viewer.addEventListener('gesturechange', onGestureChange)
     viewer.addEventListener('gestureend', onGestureEnd)
     viewer.addEventListener('wheel', onWheel, opts)
+    // スクロールバーをつかんだときも、読んでいる所へのスクロールをやめる
+    const onPointerDown = () => {
+      followStopRef.current?.()
+      handGenRef.current = speakGenRef.current
+    }
+    viewer.addEventListener('pointerdown', onPointerDown)
     return () => {
+      viewer.removeEventListener('pointerdown', onPointerDown)
       window.clearTimeout(wheelTimer)
       viewer.removeEventListener('touchstart', onTouchStart)
       viewer.removeEventListener('touchmove', onTouchMove)
@@ -1439,7 +1500,8 @@ export default function App() {
   useLayoutEffect(() => {
     const el = pageRef.current
     const viewer = viewerRef.current
-    if (!el) return
+    // ピンチの途中に枠の大きさが変わっても（スクロールバーが出たときなど）、仮の拡大は外さない
+    if (!el || pinchRef.current) return
     el.style.transform = ''
     const s = pendingScrollRef.current
     pendingScrollRef.current = null
@@ -1449,20 +1511,80 @@ export default function App() {
     viewer.scrollTop += r.top - s.top
   }, [zoom, cssWidth, cssHeight])
 
-  // 読んでいる場所が画面の外にあれば、見える所までスクロールする（拡大しているとき）
+  // 自分で拡大しているときは、読んでいる所が画面の縁の近くや外へ出たら、そこが真ん中に来るまでスクロールする。
+  // 見えている間は動かさない（行ごとに少しずつ動くと酔いやすいため）。動きの速さは「寄る」の秒数に合わせる
   useEffect(() => {
     const viewer = viewerRef.current
+    const el = pageRef.current
     // 今読んでいる部分を優先して見せる
-    const el = viewer?.querySelector('.highlight.focus') ?? viewer?.querySelector('.highlight, .selection')
-    if (!el) return
-    const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: smooth ? 'smooth' : 'auto' })
+    const target =
+      focus ??
+      (highlights.length > 0
+        ? {
+            left: Math.min(...highlights.map((b) => b.left)),
+            top: Math.min(...highlights.map((b) => b.top)),
+            right: Math.max(...highlights.map((b) => b.right)),
+            bottom: Math.max(...highlights.map((b) => b.bottom)),
+          }
+        : selection)
+    if (!viewer || !el || !target || target.left < 0) return
+    // 指で触れている間やピンチの途中、自分で見え方を変えたまとまりを読んでいる間は、自分で合わせた見え方を優先する
+    if (pinchRef.current || touchCountRef.current > 0 || el.style.transform) return
+    if (handGenRef.current === speakGenRef.current) return
+    const r = el.getBoundingClientRect()
+    const v = viewer.getBoundingClientRect()
+    const cs = getComputedStyle(viewer)
+    const areaLeft = v.left + viewer.clientLeft + (parseFloat(cs.paddingLeft) || 0)
+    const areaTop = v.top + viewer.clientTop + (parseFloat(cs.paddingTop) || 0)
+    const areaWidth = viewer.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0)
+    const areaHeight = viewer.clientHeight - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0)
+    // 横・縦それぞれ、縁から少し内側に収まっていれば 0、はみ出していれば真ん中に来るまでの移動量
+    // （画面より大きいときは、始まり（左・上）が縁の少し内側に来るまで）
+    const shift = (start: number, size: number, areaStart: number, areaSize: number) => {
+      const margin = areaSize * CAMERA_MARGIN
+      const end = start + size
+      if (start >= areaStart + margin && end <= areaStart + areaSize - margin) return 0
+      if (size > areaSize - 2 * margin) return start - (areaStart + margin)
+      return start + size / 2 - (areaStart + areaSize / 2)
+    }
+    const dx = shift(r.left + target.left * r.width, (target.right - target.left) * r.width, areaLeft, areaWidth)
+    const dy = shift(r.top + target.top * r.height, (target.bottom - target.top) * r.height, areaTop, areaHeight)
+    const clampTo = (value: number, max: number) => Math.min(Math.max(0, max), Math.max(0, value))
+    const toLeft = clampTo(viewer.scrollLeft + dx, viewer.scrollWidth - viewer.clientWidth)
+    const toTop = clampTo(viewer.scrollTop + dy, viewer.scrollHeight - viewer.clientHeight)
+    const fromLeft = viewer.scrollLeft
+    const fromTop = viewer.scrollTop
+    if (Math.abs(toLeft - fromLeft) < 1 && Math.abs(toTop - fromTop) < 1) return
+    followStopRef.current?.()
+    if (prefersReducedMotion()) {
+      viewer.scrollTo(toLeft, toTop)
+      return
+    }
+    // カメラと同じく、動き始めと止まる前をゆっくりにする
+    const ms = zoomInSecRef.current * 1000
+    const start = performance.now()
+    const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
+    let frame = 0
+    const tick = (now: number) => {
+      const t = Math.min(1, (now - start) / ms)
+      const k = ease(t)
+      viewer.scrollTo(fromLeft + (toLeft - fromLeft) * k, fromTop + (toTop - fromTop) * k)
+      frame = t < 1 ? requestAnimationFrame(tick) : 0
+      if (!frame) followStopRef.current = null
+    }
+    frame = requestAnimationFrame(tick)
+    followStopRef.current = () => {
+      cancelAnimationFrame(frame)
+      followStopRef.current = null
+    }
+    // 読む所が変わったときだけ動かす（「寄る」の秒数を変えただけでは動かさない）
   }, [highlights, selection, focus])
 
   const goTo = useCallback(
     (n: number) => {
       if (n < 1 || n > numPages) return
       stop()
+      followStopRef.current?.()
       cursorRef.current = null
       setMarker(null)
       setHighlights([])
