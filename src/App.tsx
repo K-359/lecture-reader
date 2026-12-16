@@ -210,8 +210,11 @@ function cameraShows(cam: Camera, b: Box): boolean {
   )
 }
 
-/** 自分でピンチやスクロールをしてから、カメラや自動スクロールを止めておく時間（ミリ秒） */
-const HAND_HOLD_MS = 1500
+/**
+ * 自分でピンチやスクロールをしたあと、この時間（ミリ秒）指の動きやスクロールが止まっていたら、動かし終えたとみなす。
+ * 動かしている間（惰性のスクロールも含む）はカメラや自動スクロールを止め、動かし終えたらすぐ読んでいる所へ戻る
+ */
+const HAND_SETTLE_MS = 350
 
 const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
@@ -358,11 +361,13 @@ export default function App() {
   const zoomRef = useRef(zoom)
   const pinchRef = useRef<Pinch | null>(null)
   /**
-   * 最後に自分でピンチやスクロールをして見え方を変えた時刻。そのあと少しの間（HAND_HOLD_MS）は、
-   * カメラで寄り直したり、読んでいる所へスクロールしたりしない（動かしている最中や直後に引き戻されないように）。
-   * その間が過ぎたら、読む行が次へ移ったときに、また読んでいる所へ合わせる
+   * 最後に自分でピンチやスクロールをして見え方を変えた時刻。動かしている間は、カメラで寄り直したり、
+   * 読んでいる所へスクロールしたりしない（指の動きとぶつからないように）
    */
   const handAtRef = useRef(-Infinity)
+  /** 自分で動かし終えるたびに増える。増えたら、読んでいる所へ戻る */
+  const [handEnd, setHandEnd] = useState(0)
+  const handEndSeenRef = useRef(0)
   /** この時刻までのスクロールは、アプリが動かしたもの（自分で動かした扱いにしない） */
   const autoScrollUntilRef = useRef(0)
   /** 拡大しているときに、読んでいる所までスクロールしていく動きを止める関数 */
@@ -1301,8 +1306,8 @@ export default function App() {
       move(CAMERA_HOME, zoomOutSec)
       return
     }
-    // 自分で見え方を変えた直後も、カメラを動かさない
-    if (performance.now() - handAtRef.current < HAND_HOLD_MS) return
+    // 自分で動かしている間も、カメラを動かさない（動かし終えたら handEnd が増えて、ここをもう一度通る）
+    if (touchCountRef.current > 0 || performance.now() - handAtRef.current < HAND_SETTLE_MS) return
     if (!focus) {
       if (!readingNext) move(CAMERA_HOME, zoomOutSec)
       return
@@ -1312,7 +1317,7 @@ export default function App() {
     // 次の行が今の画面の中に見えていて、寄り具合もほぼ同じなら動かさない（細かく動くと酔うため）
     if (cameraShows(current, focus) && Math.abs(current.scale - next.scale) < 0.12) return
     move(next, zoomInSec)
-  }, [focus, cameraOn, cameraMax, zoomInSec, zoomOutSec, readingNext])
+  }, [focus, cameraOn, cameraMax, zoomInSec, zoomOutSec, readingNext, handEnd])
 
   useEffect(() => {
     localStorage.setItem('autoZoom', autoZoom ? 'on' : 'off')
@@ -1330,6 +1335,23 @@ export default function App() {
   useEffect(() => {
     const viewer = viewerRef.current
     if (!viewer) return
+
+    // 自分で動かした。動きが HAND_SETTLE_MS 止まって、指も離れていたら、動かし終えたと知らせる
+    let settleTimer = 0
+    const touched = () => {
+      handAtRef.current = performance.now()
+      window.clearTimeout(settleTimer)
+      const check = () => {
+        const busy = pinchRef.current || touchCountRef.current > 0
+        const rest = HAND_SETTLE_MS - (performance.now() - handAtRef.current)
+        if (busy || rest > 0) {
+          settleTimer = window.setTimeout(check, Math.max(100, rest))
+          return
+        }
+        setHandEnd((n) => n + 1)
+      }
+      settleTimer = window.setTimeout(check, HAND_SETTLE_MS)
+    }
 
     const preview = () => {
       const p = pinchRef.current
@@ -1359,7 +1381,7 @@ export default function App() {
         setCameraSec(0)
         setCamera(CAMERA_HOME)
       }
-      handAtRef.current = performance.now()
+      touched()
       const v = viewer.getBoundingClientRect()
       const cs = getComputedStyle(viewer)
       const padX = parseFloat(cs.paddingLeft) || 0
@@ -1394,7 +1416,7 @@ export default function App() {
       const p = pinchRef.current
       pinchRef.current = null
       if (!p) return
-      handAtRef.current = performance.now()
+      touched()
       let next = clampZoom(p.shown0 * p.scale)
       if (Math.abs(next - 1) < ZOOM_SNAP) next = 1
       // 指を離した時点で見えていた位置に、ページを置く（拡大率が同じでも、2本指で動かした分はスクロールに変える）
@@ -1419,7 +1441,7 @@ export default function App() {
       // 指で触れたら、読んでいる所へのスクロールをやめる（指の動きとぶつからないように）
       touchCountRef.current = e.touches.length
       followStopRef.current?.()
-      handAtRef.current = performance.now()
+      touched()
       if (e.touches.length !== 2) return
       if (e.cancelable) e.preventDefault()
       const f = twoFingers(e.touches)
@@ -1438,7 +1460,7 @@ export default function App() {
     }
     const onTouchEnd = (e: TouchEvent) => {
       touchCountRef.current = e.touches.length
-      handAtRef.current = performance.now()
+      touched()
       if (pinchRef.current?.source === 'touch' && e.touches.length < 2) end()
     }
 
@@ -1464,7 +1486,7 @@ export default function App() {
     let wheelTimer = 0
     const onWheel = (e: WheelEvent) => {
       followStopRef.current?.()
-      handAtRef.current = performance.now()
+      touched()
       if (!e.ctrlKey) return
       e.preventDefault()
       if (!pinchRef.current) begin('wheel', e.clientX, e.clientY)
@@ -1488,12 +1510,12 @@ export default function App() {
     // スクロールバーをつかんだときも、読んでいる所へのスクロールをやめる
     const onPointerDown = () => {
       followStopRef.current?.()
-      handAtRef.current = performance.now()
+      touched()
     }
     viewer.addEventListener('pointerdown', onPointerDown)
     // 指を離したあとの惰性のスクロールや、キーでのスクロールも、自分で動かしたものとして扱う
     const onScroll = () => {
-      if (performance.now() > autoScrollUntilRef.current) handAtRef.current = performance.now()
+      if (performance.now() > autoScrollUntilRef.current) touched()
     }
     viewer.addEventListener('scroll', onScroll, { passive: true })
     // 指を離したのが PDF の外でも、触れている指の本数を正しく数える
@@ -1503,6 +1525,7 @@ export default function App() {
     window.addEventListener('touchend', onWindowTouchEnd)
     window.addEventListener('touchcancel', onWindowTouchEnd)
     return () => {
+      window.clearTimeout(settleTimer)
       viewer.removeEventListener('pointerdown', onPointerDown)
       viewer.removeEventListener('scroll', onScroll)
       window.removeEventListener('touchend', onWindowTouchEnd)
@@ -1535,25 +1558,28 @@ export default function App() {
   }, [zoom, cssWidth, cssHeight])
 
   // 自分で拡大しているときは、読んでいる所が画面の縁の近くや外へ出たら、そこが真ん中に来るまでスクロールする。
-  // 見えている間は動かさない（行ごとに少しずつ動くと酔いやすいため）。動きの速さは「寄る」の秒数に合わせる
+  // 見えている間は動かさない（行ごとに少しずつ動くと酔いやすいため）。動きの速さは「寄る」の秒数に合わせる。
+  // 自分で動かし終えたとき（handEnd が増えたとき）も、読み上げ中なら読んでいる所へ戻る
   useEffect(() => {
     const viewer = viewerRef.current
     const el = pageRef.current
-    // 今読んでいる部分を優先して見せる
-    const target =
-      focus ??
-      (highlights.length > 0
+    const afterHand = handEnd !== handEndSeenRef.current
+    handEndSeenRef.current = handEnd
+    // 今読んでいる部分を優先して見せる。動かし終えたときは、読み上げ中（光らせている所がある）ときだけ戻る
+    const shown: Box | null =
+      highlights.length > 0
         ? {
             left: Math.min(...highlights.map((b) => b.left)),
             top: Math.min(...highlights.map((b) => b.top)),
             right: Math.max(...highlights.map((b) => b.right)),
             bottom: Math.max(...highlights.map((b) => b.bottom)),
           }
-        : selection)
+        : selection
+    const target = afterHand ? focus : (focus ?? shown)
     if (!viewer || !el || !target || target.left < 0) return
-    // 指で触れている間やピンチの途中、自分で見え方を変えたまとまりを読んでいる間は、自分で合わせた見え方を優先する
+    // 指で触れている間やピンチの途中、スクロールしている間は、指の動きを優先する（動かし終えたらもう一度ここを通る）
     if (pinchRef.current || touchCountRef.current > 0 || el.style.transform) return
-    if (performance.now() - handAtRef.current < HAND_HOLD_MS) return
+    if (performance.now() - handAtRef.current < HAND_SETTLE_MS) return
     const r = el.getBoundingClientRect()
     const v = viewer.getBoundingClientRect()
     const cs = getComputedStyle(viewer)
@@ -1602,8 +1628,8 @@ export default function App() {
       cancelAnimationFrame(frame)
       followStopRef.current = null
     }
-    // 読む所が変わったときだけ動かす（「寄る」の秒数を変えただけでは動かさない）
-  }, [highlights, selection, focus])
+    // 読む所が変わったときと、自分で動かし終えたときだけ動かす（「寄る」の秒数を変えただけでは動かさない）
+  }, [highlights, selection, focus, handEnd])
 
   const goTo = useCallback(
     (n: number) => {
