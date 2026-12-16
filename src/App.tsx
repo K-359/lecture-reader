@@ -469,13 +469,24 @@ export default function App() {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  // 表示領域の大きさに合わせてページを描くため、大きさの変化を見張る
+  // 表示領域の大きさに合わせてページを描くため、大きさの変化を見張る。
+  // 大きさはスクロールバーを含めて測る。スクロールバーの分を引くと、拡大してはみ出す → スクロールバーが出て
+  // 領域が狭まる → ページを小さく描く → はみ出さなくなってスクロールバーが消える → … を繰り返し、表示が振動する
   useEffect(() => {
     const el = viewerRef.current
     if (!el) return
-    const ro = new ResizeObserver(([entry]) =>
-      setViewerSize({ width: entry.contentRect.width, height: entry.contentRect.height }),
-    )
+    const ro = new ResizeObserver(([entry]) => {
+      const cs = getComputedStyle(el)
+      const px = (v: string) => parseFloat(v) || 0
+      const border = entry.borderBoxSize?.[0]
+      const width = border
+        ? border.inlineSize - px(cs.paddingLeft) - px(cs.paddingRight) - px(cs.borderLeftWidth) - px(cs.borderRightWidth)
+        : entry.contentRect.width
+      const height = border
+        ? border.blockSize - px(cs.paddingTop) - px(cs.paddingBottom) - px(cs.borderTopWidth) - px(cs.borderBottomWidth)
+        : entry.contentRect.height
+      setViewerSize((s) => (s.width === width && s.height === height ? s : { width, height }))
+    })
     ro.observe(el)
     return () => ro.disconnect()
   }, [])
