@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { parse } from 'dotenv'
 
-const KEYS = ['ANTHROPIC_API_KEY', 'AZURE_SPEECH_KEY', 'AZURE_SPEECH_REGION', 'READER_MODEL', 'READER_EFFORT', 'READER_THINKING', 'ASK_MODEL']
+const KEYS = ['ANTHROPIC_API_KEY', 'AZURE_SPEECH_KEY', 'AZURE_SPEECH_REGION', 'GOOGLE_TTS_API_KEY', 'READER_MODEL', 'READER_EFFORT', 'READER_THINKING', 'ASK_MODEL']
 const REQUIRED = ['ANTHROPIC_API_KEY', 'AZURE_SPEECH_KEY', 'AZURE_SPEECH_REGION']
 
 const env = parse(readFileSync('.env'))

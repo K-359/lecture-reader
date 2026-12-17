@@ -47,6 +47,19 @@ export async function listAzureVoices(): Promise<AzureVoice[]> {
 const escapeXml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
 
+/**
+ * Azure の返事（音声の始まり）をこの時間（ミリ秒）まで待つ。ふつうは 1 秒もかからない。
+ * 超えたら予備の声（Google）で作り直したほうが、声が早く出る
+ */
+const AZURE_FIRST_BYTE_MS = 2500
+
+/** 声が男性か女性か（予備の声を合わせるため）。一覧をまだ取っていなければ、名前で見分ける */
+export function azureVoiceGender(voice: string): 'female' | 'male' {
+  const known = voicesCache?.find((v) => v.id === voice)
+  if (known) return known.label.includes('（男性）') ? 'male' : 'female'
+  return /Keita|Daichi|Naoki|Masaru/i.test(voice) ? 'male' : 'female'
+}
+
 export type AzureAudio = {
   /** MP3 */
   audio: ArrayBuffer
@@ -65,7 +78,11 @@ export async function synthesizeAzure(text: string, voice: string, speed: number
   const ssml =
     `<speak version="1.0" xml:lang="ja-JP"><voice name="${escapeXml(voice)}">` +
     `<prosody rate="${speed.toFixed(2)}">${escapeXml(text)}</prosody></voice></speak>`
-  const timeout = AbortSignal.timeout(15000)
+  // 返事（音声の始まり）が AZURE_FIRST_BYTE_MS 以内に来なければ、あきらめて予備の声に回す。
+  // 来たあとは、音声を最後まで受け取るのに 15 秒まで待つ
+  const firstByte = new AbortController()
+  const firstByteTimer = setTimeout(() => firstByte.abort(), AZURE_FIRST_BYTE_MS)
+  const timeout = AbortSignal.any([AbortSignal.timeout(15000), firstByte.signal])
   let res: Response
   try {
     res = await fetch(`https://${region()}.tts.speech.microsoft.com/cognitiveservices/v1`, {
@@ -80,9 +97,12 @@ export async function synthesizeAzure(text: string, voice: string, speed: number
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     })
   } catch (e) {
+    clearTimeout(firstByteTimer)
     if (signal?.aborted) throw e
+    if (firstByte.signal.aborted) throw new AzureUnavailableError('Azure の音声の返事が遅すぎます。')
     throw new AzureUnavailableError('Azure の音声につながりません。')
   }
+  clearTimeout(firstByteTimer)
   if (!res.ok || !res.body) {
     const detail = await res.text().catch(() => '')
     console.error('[azure] 合成に失敗:', res.status, detail.slice(0, 300))

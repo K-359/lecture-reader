@@ -704,6 +704,7 @@ export default function App() {
           setStatus((s) => (s.kind === 'speaking' ? { kind: 'idle' } : s))
         },
         onFallback: (message) => setVoiceNotice(`${message}（ブラウザの声で読みます）`),
+        onNotice: setVoiceNotice,
       })
     },
     [engine, rate, currentSpeaker, azureVoice],

@@ -28,7 +28,15 @@ import {
   type ExplainTarget,
   type ReadUnit,
 } from './prompt.ts'
-import { AzureUnavailableError, listAzureVoices, STT_MAX_BYTES, synthesizeAzure, transcribeAzure } from './azure.ts'
+import {
+  AzureUnavailableError,
+  azureVoiceGender,
+  listAzureVoices,
+  STT_MAX_BYTES,
+  synthesizeAzure,
+  transcribeAzure,
+} from './azure.ts'
+import { googleConfigured, synthesizeGoogle } from './googleTts.ts'
 import { engineName, listStyles, synthesize, VoicevoxUnavailableError, type LocalEngine } from './voicevox.ts'
 
 // 読み取りは書き起こしだけなので、速さを優先して Haiku の思考なしを既定にする
@@ -98,7 +106,15 @@ app.get('/api/tts/azure/voices', async (c) => {
 })
 
 /**
- * 文章を音声にする。engine: voicevox・aivis（speaker でスタイルを指定、WAV を返す）または azure（voice で声を指定、MP3 を返す）
+ * Azure が失敗したら、この時間（ミリ秒）は Azure を試さずに、はじめから Google で作る
+ * （無料プランの「60 秒に 20 回まで」に届いたときなど、続けて頼んでも失敗して、その分だけ声が遅れるため）
+ */
+const AZURE_COOLDOWN_MS = 20_000
+let azureSkipUntil = 0
+
+/**
+ * 文章を音声にする。engine: voicevox・aivis（speaker でスタイルを指定、WAV を返す）または azure（voice で声を指定、MP3 を返す）。
+ * azure が使えないとき（混み合い・返事が遅い・つながらない）は、すぐに Google の声で作って返す（X-TTS-Engine: google）
  */
 app.post('/api/tts', async (c) => {
   const body = (await c.req.json().catch(() => null)) as {
@@ -121,9 +137,20 @@ app.post('/api/tts', async (c) => {
   try {
     const startedAt = Date.now()
     if (engine === 'azure') {
-      const out = await synthesizeAzure(text, voice, speed, signal)
-      console.log(`[tts] azure ${Date.now() - startedAt}ms (first ${out.firstByteMs}ms) ${text.length}文字`)
-      return c.body(out.audio, 200, { 'Content-Type': 'audio/mpeg' })
+      if (Date.now() >= azureSkipUntil || !googleConfigured()) {
+        try {
+          const out = await synthesizeAzure(text, voice, speed, signal)
+          console.log(`[tts] azure ${Date.now() - startedAt}ms (first ${out.firstByteMs}ms) ${text.length}文字`)
+          return c.body(out.audio, 200, { 'Content-Type': 'audio/mpeg', 'X-TTS-Engine': 'azure' })
+        } catch (error) {
+          if (signal.aborted || !googleConfigured()) throw error
+          azureSkipUntil = Date.now() + AZURE_COOLDOWN_MS
+          console.error(`[tts] Azure が使えないので Google で作る（${Date.now() - startedAt}ms）:`, error instanceof Error ? error.message : error)
+        }
+      }
+      const audio = await synthesizeGoogle(text, azureVoiceGender(voice), speed, signal)
+      console.log(`[tts] google ${Date.now() - startedAt}ms ${text.length}文字`)
+      return c.body(audio, 200, { 'Content-Type': 'audio/mpeg', 'X-TTS-Engine': 'google' })
     }
     const wav = await synthesize(text, speaker, speed, signal, engine)
     console.log(`[tts] ${engine} ${Date.now() - startedAt}ms ${text.length}文字`)

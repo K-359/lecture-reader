@@ -36,8 +36,10 @@ export type SpeakOptions = {
   marks?: number[]
   /** 読み終わった、または止めたとき */
   onEnd: () => void
-  /** VOICEVOX が使えず、ブラウザの声に切り替えたとき */
+  /** VOICEVOX・AivisSpeech・Azure が使えず、ブラウザの声に切り替えたとき */
   onFallback?: (message: string) => void
+  /** Azure が使えず、サーバーが Google の声で作ったとき（声は出るので、知らせるだけ） */
+  onNotice?: (message: string) => void
 }
 
 // ---------- ブラウザの声 ----------
@@ -252,6 +254,13 @@ function speakBrowser(parts: string[], starts: number[], opts: SpeakOptions) {
 
 const MAX_CACHE = 60
 const audioCache = new Map<string, Promise<AudioBuffer>>()
+/** Azure の代わりに Google の声で作られた音声 */
+const googleBuffers = new WeakSet<AudioBuffer>()
+/**
+ * 音声が届くまでこの時間（ミリ秒）待って来なければ、あきらめてブラウザの声で読む
+ * （サーバーは Azure を 2.5 秒待ち、だめならすぐ Google で作るので、ふつうはこれより十分早く届く）
+ */
+const TTS_TIMEOUT_MS = 6000
 
 /** 同じ文はもう一度合成しない（「もう一度」ボタンや、同じ場所を押し直したとき用） */
 function synthesizeCached(text: string, opts: SpeakOptions, signal: AbortSignal): Promise<AudioBuffer> {
@@ -261,23 +270,29 @@ function synthesizeCached(text: string, opts: SpeakOptions, signal: AbortSignal)
   const key = `${JSON.stringify(voice)}|${rate}|${text}`
   const hit = audioCache.get(key)
   if (hit) return hit
+  const timeout = new AbortController()
+  const timer = window.setTimeout(() => timeout.abort(), TTS_TIMEOUT_MS)
   const p = apiFetch('/api/tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...voice, text, speed: rate }),
-    signal,
+    signal: anySignal(signal, timeout.signal),
   })
     .then(async (res) => {
-      if (!res.ok) {
+      if (!res.ok || res.status === 204) {
         const data = (await res.json().catch(() => ({}))) as { error?: string }
         throw new Error(data.error ?? (azure ? 'Azure' : ENGINE_NAMES[opts.engine as LocalEngine]) + ' で音声を作れませんでした。')
       }
-      return getAudioContext().decodeAudioData(await res.arrayBuffer())
+      const buffer = await getAudioContext().decodeAudioData(await res.arrayBuffer())
+      if (res.headers.get('X-TTS-Engine') === 'google') googleBuffers.add(buffer)
+      return buffer
     })
     .catch((e: unknown) => {
       audioCache.delete(key)
+      if (timeout.signal.aborted && !signal.aborted) throw new Error('音声が届くのが遅すぎます。')
       throw e
     })
+    .finally(() => clearTimeout(timer))
   audioCache.set(key, p)
   if (audioCache.size > MAX_CACHE) audioCache.delete(audioCache.keys().next().value!)
   return p
@@ -310,6 +325,27 @@ function voicedRange(buffer: AudioBuffer): { start: number; end: number } {
   return range
 }
 
+/** どちらかが止められたら止まる signal（AbortSignal.any が使えない古い Safari 向け） */
+function anySignal(a: AbortSignal, b: AbortSignal): AbortSignal {
+  if (a.aborted) return a
+  if (b.aborted) return b
+  const c = new AbortController()
+  a.addEventListener('abort', () => c.abort(), { once: true })
+  b.addEventListener('abort', () => c.abort(), { once: true })
+  return c.signal
+}
+
+/**
+ * 音を出せる状態にする。止まっていたら（iPad で画面を消したあとなど）動かしてみて、
+ * 0.5 秒たっても動かなければ false（そのまま鳴らすと、音が出ないまま「鳴り終わった」も来ずに止まってしまう）
+ */
+async function ensureAudioRunning(): Promise<boolean> {
+  const ctx = getAudioContext()
+  if (ctx.state === 'running') return true
+  await Promise.race([ctx.resume().catch(() => undefined), new Promise((r) => setTimeout(r, 500))])
+  return (ctx.state as AudioContextState) === 'running'
+}
+
 /** from 秒から to 秒までを鳴らす */
 function play(buffer: AudioBuffer, from: number, to: number): Promise<void> {
   return new Promise((resolve) => {
@@ -317,7 +353,12 @@ function play(buffer: AudioBuffer, from: number, to: number): Promise<void> {
     const source = ctx.createBufferSource()
     source.buffer = buffer
     source.connect(ctx.destination)
-    source.onended = () => resolve()
+    // 途中で音が止まって「鳴り終わった」が来なくても、長さ分（＋少し）たったら次へ進む
+    const guard = window.setTimeout(() => resolve(), (to - from) * 1000 + 1500)
+    source.onended = () => {
+      clearTimeout(guard)
+      resolve()
+    }
     currentSource = source
     source.start(0, from, Math.max(0.01, to - from))
   })
@@ -330,11 +371,13 @@ async function speakBuffered(parts: string[], starts: number[], opts: SpeakOptio
   const signal = sessionAbort.signal
   const get = (i: number) => (pending[i] ??= synthesizeCached(parts[i], opts, signal))
 
+  let noticed = false
   for (let i = 0; i < parts.length; i++) {
     let buffer: AudioBuffer
     try {
       buffer = await get(i)
       if (i + 1 < parts.length) get(i + 1).catch(() => undefined)
+      if (!(await ensureAudioRunning())) throw new Error('音を出せませんでした。')
     } catch (e) {
       if (mySession !== session) return
       // VOICEVOX・AivisSpeech・Azure が使えないときは、残りをブラウザの声で読む
@@ -343,6 +386,10 @@ async function speakBuffered(parts: string[], starts: number[], opts: SpeakOptio
       return
     }
     if (mySession !== session) return
+    if (!noticed && googleBuffers.has(buffer)) {
+      noticed = true
+      opts.onNotice?.('Azure の声が使えないので、Google の声で読んでいます')
+    }
     if (i === 0) opts.onStart?.()
     opts.onProgress?.(starts[i])
     // 前後の無音を削って鳴らす（最後の文は終わりもすぐ切る。文と文の間は少し残す）
