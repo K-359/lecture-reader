@@ -360,6 +360,83 @@
   }
 }
 
+/*
+ * 質問の答えを考えている間、画面のいちばん外の枠を、色を巡らせながらふわっと光らせる。
+ * 視野の中心が見えにくくても、周りの視野で「考え中」と分かるように、枠全体を明るく光らせる
+ */
+@property --glow-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+
+.thinking-glow {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.4s ease;
+}
+
+.thinking-glow.on {
+  opacity: 1;
+}
+
+/* 色が巡る枠（ぼかして光のように見せる） */
+.thinking-glow::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  padding: 16px;
+  background: conic-gradient(from var(--glow-angle), #00e5ff, #8f6bff, #ff5cd6, #ffd400, #00e5ff);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  filter: blur(8px);
+  animation: glow-spin 3s linear infinite paused;
+}
+
+/* 内側へにじむ光（ふわんふわんと強弱をつける） */
+.thinking-glow::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  box-shadow:
+    inset 0 0 40px 14px rgba(0, 229, 255, 0.75),
+    inset 0 0 130px 40px rgba(143, 107, 255, 0.5);
+  animation: glow-breathe 1.4s ease-in-out infinite alternate paused;
+}
+
+.thinking-glow.on::before,
+.thinking-glow.on::after {
+  animation-play-state: running;
+}
+
+@keyframes glow-spin {
+  to {
+    --glow-angle: 360deg;
+  }
+}
+
+@keyframes glow-breathe {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thinking-glow::before,
+  .thinking-glow::after {
+    animation: none;
+  }
+}
+
 .empty {
   display: grid;
   place-content: center;

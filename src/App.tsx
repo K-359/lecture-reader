@@ -1781,6 +1781,8 @@ export default function App() {
         if (file) void loadFile(file)
       }}
     >
+      {/* 質問の答えを考えている間、画面の外枠を光らせる */}
+      <div className={`thinking-glow ${asking === 'thinking' ? 'on' : ''}`} aria-hidden="true" />
       <input
         ref={fileInputRef}
         type="file"
