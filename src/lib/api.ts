@@ -143,7 +143,11 @@ export async function findReadings(
 /** 声での質問のやり取り（同じページで続けて聞いたとき、前の質問を踏まえて答えてもらう） */
 export type AskTurn = { question: string; answer: string }
 
-/** ページについての質問に答えてもらう。box は答えが話している場所（なければ null） */
+/**
+ * ページについての質問に答えてもらう。box は答えが話している場所（なければ null）。
+ * 答えは書いている途中から少しずつ届くので、届くたびに onAnswer（今までに届いた答え全体）を呼ぶ。
+ * 返事は1行1つの JSON（サーバーの /api/ask を参照）
+ */
 export async function askAbout(
   req: {
     pageImage: string
@@ -156,6 +160,7 @@ export async function askAbout(
     history: AskTurn[]
   },
   signal?: AbortSignal,
+  onAnswer?: (soFar: string) => void,
 ): Promise<{ answer: string; box: Box | null }> {
   const res = await apiFetch('/api/ask', {
     method: 'POST',
@@ -163,9 +168,33 @@ export async function askAbout(
     body: JSON.stringify(req),
     signal,
   })
-  const data = (await res.json().catch(() => ({}))) as { answer?: string; box?: Box | null; error?: string }
-  if (!res.ok || typeof data.answer !== 'string') throw new Error(data.error ?? '答えを作れませんでした。')
-  return { answer: data.answer, box: data.box ?? null }
+  if (!res.ok || !res.body) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string }
+    throw new Error(data.error ?? '答えを作れませんでした。')
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  let soFar = ''
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (value) buffer += value
+    let nl: number
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, nl).trim()
+      buffer = buffer.slice(nl + 1)
+      if (!line) continue
+      const msg = JSON.parse(line) as
+        | { type: 'answer'; text: string }
+        | { type: 'done'; answer: string; box: Box | null }
+        | { type: 'error'; error: string }
+      if (msg.type === 'answer') {
+        soFar += msg.text
+        onAnswer?.(soFar)
+      } else if (msg.type === 'done') return { answer: msg.answer, box: msg.box ?? null }
+      else throw new Error(msg.error)
+    }
+    if (done) throw new Error('答えを作れませんでした。')
+  }
 }
 
 /** 表の1行（声に出す文と、その行の範囲。範囲が分からなければ null） */

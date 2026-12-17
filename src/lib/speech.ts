@@ -117,7 +117,7 @@ function splitShort(s: string): string[] {
  * 声が出るまでの時間は最初のかたまりの長さで、続けてクリックしたときの待ちは作りかけのかたまりの長さで決まる。
  * （ブラウザの声では不要な間ができるだけなので切らない）
  */
-function splitText(text: string, voicevox: boolean): string[] {
+function splitText(text: string, voicevox: boolean, shortFirst = false): string[] {
   const sentences = text
     .split(/(?<=[。．！？!?])|\n+/)
     .map((s) => s.trim())
@@ -137,9 +137,31 @@ function splitText(text: string, voicevox: boolean): string[] {
     if (buf) out.push(buf)
     return out
   })
-  if (!voicevox) return parts
+  if (!voicevox) {
+    // 少しずつ届く答えでは、最初の読点までを先に声にする（文が書き終わるのを待たずに作り始められる）
+    const cut = shortFirst && parts.length > 0 ? firstCommaCut(parts[0]) : 0
+    if (cut > 0 && cut < parts[0].length) parts.splice(0, 1, parts[0].slice(0, cut), parts[0].slice(cut))
+    return parts
+  }
   if (parts.length > 0) parts.splice(0, 1, ...splitFirstChunk(parts[0]))
   return parts.flatMap(splitShort).filter((p) => p.trim().length > 0)
+}
+
+/** 文の区切り（splitText と同じ）で、最後の区切りの直後の位置。区切りがなければ 0 */
+function lastSentenceEnd(text: string): number {
+  let end = 0
+  for (const m of text.matchAll(/[。．！？!?]|\n+/g)) end = m.index + m[0].length
+  return end
+}
+
+/**
+ * 最初のかたまりを切る位置（最初の読点の直後）。6〜25文字目にあるときだけ切る（短すぎ・長すぎは切らない）。
+ * 書きかけの文でも、読点まで届いていれば同じ位置になる（あとから文が続いても、切る位置が変わらない）
+ */
+function firstCommaCut(s: string): number {
+  const m = /[、，,]/.exec(s.slice(6))
+  const at = m ? 6 + m.index + 1 : 0
+  return at > 0 && at <= 25 ? at : 0
 }
 
 /**
@@ -212,8 +234,53 @@ export function speak(text: string, opts: SpeakOptions) {
     return
   }
   const starts = startsOf(text, parts)
-  if (opts.engine !== 'browser') void speakBuffered(parts, starts, opts, session)
+  if (opts.engine !== 'browser') void speakBuffered(fixedFeed(parts, starts), opts, session)
   else speakBrowser(parts, starts, opts)
+}
+
+/** 少しずつ届く文章を読むときの、受け口 */
+export type SpeechStream = {
+  /** 今までに届いた文章全体（前に渡したものの続き）。書き終わった文から読んでいく */
+  update: (soFar: string) => void
+  /** 文章がそろった（最後まで読んだら onEnd） */
+  end: (full: string) => void
+}
+
+/**
+ * 少しずつ届く文章（質問の答え）を、届いた文から順に読む。最初は読点までを先に声にして、早く読み始める。
+ * ブラウザの声は、そろってから読む
+ */
+export function speakStream(opts: SpeakOptions): SpeechStream {
+  stopSpeech()
+  const mySession = session
+  const voicevox = opts.engine === 'voicevox' || opts.engine === 'aivis'
+  const feed: PartFeed = { parts: [], starts: [], closed: false, next: () => Promise.resolve() }
+  let wake: () => void = () => undefined
+  feed.next = () => new Promise<void>((resolve) => (wake = resolve))
+  const refresh = (text: string, closed: boolean) => {
+    if (mySession !== session || feed.closed) return
+    // 書き終わった文（と、最初の文の読点まで）だけを読む。文の途中で切ると抑揚が変になる
+    let cut = closed ? text.length : lastSentenceEnd(text)
+    if (!closed && cut === 0 && !voicevox) cut = firstCommaCut(text.trimStart()) + (text.length - text.trimStart().length)
+    const ready = text.slice(0, cut)
+    const parts = splitText(ready, voicevox, true)
+    const starts = startsOf(ready, parts)
+    feed.parts.push(...parts.slice(feed.parts.length))
+    feed.starts.push(...starts.slice(feed.starts.length))
+    feed.closed = closed
+    feed.onGrow?.()
+    wake()
+  }
+  if (opts.engine !== 'browser') void speakBuffered(feed, opts, mySession)
+  return {
+    update: (soFar) => refresh(soFar, false),
+    end: (full) => {
+      refresh(full, true)
+      if (opts.engine !== 'browser' || mySession !== session) return
+      if (feed.parts.length === 0) opts.onEnd()
+      else speakBrowser(feed.parts, feed.starts, opts)
+    },
+  }
 }
 
 /**
@@ -364,25 +431,62 @@ function play(buffer: AudioBuffer, from: number, to: number): Promise<void> {
   })
 }
 
+/** 読むかたまりのならび。少しずつ届く文章（質問の答え）では、あとから足されていく */
+type PartFeed = {
+  parts: string[]
+  /** それぞれのかたまりが、元の文章の何文字目から始まるか */
+  starts: number[]
+  /** もう増えない */
+  closed: boolean
+  /** かたまりが増えるか、閉じるまで待つ */
+  next: () => Promise<void>
+  /** かたまりが増えたとき（読んでいる間に、次のかたまりの声を作り始めるため） */
+  onGrow?: () => void
+}
+
+const fixedFeed = (parts: string[], starts: number[]): PartFeed => ({
+  parts,
+  starts,
+  closed: true,
+  next: () => Promise.resolve(),
+})
+
 /** VOICEVOX・AivisSpeech・Azure: サーバーで合成した音声を順に鳴らす */
-async function speakBuffered(parts: string[], starts: number[], opts: SpeakOptions, mySession: number) {
+async function speakBuffered(feed: PartFeed, opts: SpeakOptions, mySession: number) {
   // 今読んでいる文の再生中に、次の文を先に合成しておく
   const pending: (Promise<AudioBuffer> | undefined)[] = []
   const signal = sessionAbort.signal
-  const get = (i: number) => (pending[i] ??= synthesizeCached(parts[i], opts, signal))
+  const get = (i: number) => (pending[i] ??= synthesizeCached(feed.parts[i], opts, signal))
+  let i = 0
+  // 届いたかたまりは、読んでいる途中でもすぐ声を作り始める（最初のかたまりと、今読んでいるものの次）
+  feed.onGrow = () => {
+    if (mySession !== session) return
+    if (i < feed.parts.length) get(i).catch(() => undefined)
+    if (i + 1 < feed.parts.length) get(i + 1).catch(() => undefined)
+  }
 
   let noticed = false
-  for (let i = 0; i < parts.length; i++) {
+  for (;;) {
+    if (i >= feed.parts.length) {
+      if (feed.closed) break
+      await feed.next()
+      if (mySession !== session) return
+      continue
+    }
     let buffer: AudioBuffer
     try {
       buffer = await get(i)
-      if (i + 1 < parts.length) get(i + 1).catch(() => undefined)
+      if (i + 1 < feed.parts.length) get(i + 1).catch(() => undefined)
       if (!(await ensureAudioRunning())) throw new Error('音を出せませんでした。')
     } catch (e) {
       if (mySession !== session) return
-      // VOICEVOX・AivisSpeech・Azure が使えないときは、残りをブラウザの声で読む
+      // VOICEVOX・AivisSpeech・Azure が使えないときは、残りを（そろうのを待って）ブラウザの声で読む
       opts.onFallback?.(e instanceof Error ? e.message : '音声を作れません。')
-      speakBrowser(parts.slice(i), starts.slice(i), { ...opts, onStart: i === 0 ? opts.onStart : undefined })
+      while (!feed.closed) {
+        await feed.next()
+        if (mySession !== session) return
+      }
+      speakBrowser(feed.parts.slice(i), feed.starts.slice(i), { ...opts, onStart: i === 0 ? opts.onStart : undefined })
       return
     }
     if (mySession !== session) return
@@ -391,20 +495,23 @@ async function speakBuffered(parts: string[], starts: number[], opts: SpeakOptio
       opts.onNotice?.('Azure の声が使えないので、Google の声で読んでいます')
     }
     if (i === 0) opts.onStart?.()
-    opts.onProgress?.(starts[i])
+    const start = feed.starts[i]
+    opts.onProgress?.(start)
     // 前後の無音を削って鳴らす（最後の文は終わりもすぐ切る。文と文の間は少し残す）
+    const last = feed.closed && i === feed.parts.length - 1
     const voiced = voicedRange(buffer)
     const from = Math.max(0, voiced.start - PAD_HEAD)
-    const to = Math.min(buffer.duration, voiced.end + (i === parts.length - 1 ? PAD_END : PAD_BETWEEN))
+    const to = Math.min(buffer.duration, voiced.end + (last ? PAD_END : PAD_BETWEEN))
     // この区切りの中にある切れ目は、声の長さを文字数で割って、だいたいの時刻に進める
-    const len = parts[i].length
+    const len = feed.parts[i].length
     for (const mark of opts.marks ?? []) {
-      if (mark <= starts[i] || mark >= starts[i] + len) continue
-      const delay = voiced.start - from + ((voiced.end - voiced.start) * (mark - starts[i])) / len
+      if (mark <= start || mark >= start + len) continue
+      const delay = voiced.start - from + ((voiced.end - voiced.start) * (mark - start)) / len
       markTimers.push(window.setTimeout(() => mySession === session && opts.onProgress?.(mark), delay * 1000))
     }
     await play(buffer, from, to)
     if (mySession !== session) return
+    i++
   }
   opts.onEnd()
 }

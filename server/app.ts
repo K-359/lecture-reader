@@ -535,47 +535,123 @@ app.post('/api/ask', async (c) => {
   const focusText = typeof b.focusText === 'string' ? b.focusText.slice(0, 1500) : ''
   const history = Array.isArray(b.history) ? b.history.filter(isAskTurn).slice(-4) : []
   const startedAt = Date.now()
-  try {
-    const response = await client().messages.create(
+  const ms = client().messages.stream({
+    model: askModel(),
+    max_tokens: 4000,
+    thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
+    output_config: { effort: effort(), format: { type: 'json_schema', schema: ASK_SCHEMA } },
+    system: ASK_SYSTEM_PROMPT,
+    messages: [
       {
-        model: askModel(),
-        max_tokens: 4000,
-        thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
-        output_config: { effort: effort(), format: { type: 'json_schema', schema: ASK_SCHEMA } },
-        system: ASK_SYSTEM_PROMPT,
-        messages: [
-          {
-            role: 'user',
-            content: [
-              imageBlock(b.pageImage),
-              ...(typeof b.detailImage === 'string' ? [imageBlock(b.detailImage)] : []),
-              { type: 'text', text: buildAskPrompt({ size, question, pageText, focusText, history }) },
-            ],
-          },
+        role: 'user',
+        content: [
+          imageBlock(b.pageImage),
+          ...(typeof b.detailImage === 'string' ? [imageBlock(b.detailImage)] : []),
+          { type: 'text', text: buildAskPrompt({ size, question, pageText, focusText, history }) },
         ],
       },
-      { signal: c.req.raw.signal },
-    )
-    if (response.stop_reason === 'refusal') return c.json({ answer: 'この質問には答えられません。', box: null })
-    const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
-    let parsed: { answer?: unknown; box?: unknown } = {}
-    try {
-      parsed = JSON.parse(json) as { answer?: unknown; box?: unknown }
-    } catch {
-      console.error('[ask] 返事の形が正しくありません:', json.slice(0, 200))
-      return c.json({ error: '答えを作れませんでした。' }, 502)
-    }
-    const answer = typeof parsed.answer === 'string' ? parsed.answer.trim() : ''
-    if (!answer) return c.json({ error: '答えを作れませんでした。' }, 502)
-    console.log(
-      `[ask] ${Date.now() - startedAt}ms model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
-    )
-    return c.json({ answer, box: toBox(parsed.box, size) })
+    ],
+  })
+
+  // 送る準備ができる前に届いた行は、ためておく
+  const queued: string[] = []
+  let write: ((line: string) => Promise<void>) | null = null
+  const emit = (obj: object) => {
+    const line = `${JSON.stringify(obj)}\n`
+    if (write) void write(line)
+    else queued.push(line)
+  }
+
+  // 答え（answer）は JSON の最初の欄なので、書いている途中から取り出して送る（ブラウザは届いた文から読み始める）
+  let sentAnswer = ''
+  let firstMs = 0
+  ms.on('text', (_delta, snapshot) => {
+    const answer = partialJsonString(snapshot, 'answer')
+    if (answer === null || answer === sentAnswer) return
+    if (!firstMs) firstMs = Date.now() - startedAt
+    emit({ type: 'answer', text: answer.slice(sentAnswer.length) })
+    sentAnswer = answer
+  })
+
+  // 最初の文字が届くまでに失敗したら（APIキーの間違いや混雑など）、ふつうのエラーとして返す
+  try {
+    await new Promise<void>((resolve, reject) => {
+      ms.on('text', () => resolve())
+      ms.on('end', () => resolve())
+      ms.on('error', reject)
+    })
   } catch (error) {
-    if (c.req.raw.signal.aborted) return c.body(null, 204)
     return c.json(...apiErrorResponse('ask', error))
   }
+
+  c.header('Content-Type', 'application/x-ndjson; charset=utf-8')
+  c.header('Cache-Control', 'no-store')
+  return stream(c, async (out) => {
+    // ブラウザが質問をやめたら（別の場所を押したなど）、モデルへの依頼も止める
+    out.onAbort(() => ms.abort())
+    write = (line) => out.write(line).then(() => undefined)
+    for (const line of queued.splice(0)) await out.write(line)
+    try {
+      const response = await ms.finalMessage()
+      if (response.stop_reason === 'refusal') {
+        emit({ type: 'done', answer: 'この質問には答えられません。', box: null })
+        return
+      }
+      const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
+      let parsed: { answer?: unknown; box?: unknown } = {}
+      try {
+        parsed = JSON.parse(json) as { answer?: unknown; box?: unknown }
+      } catch {
+        console.error('[ask] 返事の形が正しくありません:', json.slice(0, 200))
+      }
+      const answer = typeof parsed.answer === 'string' ? parsed.answer.trim() : ''
+      if (!answer) {
+        emit({ type: 'error', error: '答えを作れませんでした。' })
+        return
+      }
+      console.log(
+        `[ask] first ${firstMs}ms / done ${Date.now() - startedAt}ms model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
+      )
+      emit({ type: 'done', answer, box: toBox(parsed.box, size) })
+    } catch (error) {
+      if (ms.aborted) return
+      emit({ type: 'error', error: apiErrorResponse('ask', error)[0].error })
+    }
+  })
 })
+
+/**
+ * 書きかけの JSON から、文字列の欄 key の、今まで書かれた分を取り出す（まだ欄が始まっていなければ null）。
+ * 書きかけのエスケープ（\ や \u の途中）は、続きが届くまで含めない
+ */
+function partialJsonString(snapshot: string, key: string): string | null {
+  const m = new RegExp(`"${key}"\\s*:\\s*"`).exec(snapshot)
+  if (!m) return null
+  let raw = ''
+  for (let i = m.index + m[0].length; i < snapshot.length; i++) {
+    const ch = snapshot[i]
+    if (ch === '"') break
+    if (ch === '\\') {
+      const next = snapshot[i + 1]
+      if (next === undefined) break
+      if (next === 'u') {
+        if (i + 6 > snapshot.length) break
+        raw += snapshot.slice(i, i + 6)
+        i += 5
+        continue
+      }
+      raw += ch + next
+      i++
+      continue
+    }
+    raw += ch
+  }
+  try {
+    return JSON.parse(`"${raw}"`) as string
+  } catch {
+    return null
+  }
+}
 
 // ---------- 記号や式を含む行の読み方 ----------
 

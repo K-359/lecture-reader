@@ -31,6 +31,7 @@ import {
   fetchVoicevoxStyles,
   prefetchSpeech,
   speak,
+  speakStream,
   speechSupported,
   stopSpeech,
   unlockSpeech,
@@ -715,6 +716,48 @@ export default function App() {
     [sayParts],
   )
 
+  /**
+   * 少しずつ届く答え（質問の答え）を、届いた文から読む。答えが話している場所（box）は最後に分かるので、
+   * 分かったら setBox で光らせる。onVoice: 声が出始めたとき
+   */
+  const sayStreaming = useCallback(
+    (startedAt: number, onVoice?: () => void) => {
+      const gen = ++speakGenRef.current
+      let box: Box | null = null
+      setStatus({ kind: 'speaking' })
+      setVoiceMs(null)
+      setVoiceNotice('')
+      setFocus(null)
+      const feed = speakStream({
+        engine,
+        rate,
+        speaker: currentSpeaker,
+        azureVoice,
+        onStart: () => {
+          setVoiceMs(performance.now() - startedAt)
+          onVoice?.()
+        },
+        onProgress: () => setFocus(box),
+        onEnd: () => {
+          if (gen !== speakGenRef.current) return
+          setFocus(null)
+          setStatus((s) => (s.kind === 'speaking' ? { kind: 'idle' } : s))
+        },
+        onFallback: (message) => setVoiceNotice(`${message}（ブラウザの声で読みます）`),
+        onNotice: setVoiceNotice,
+      })
+      return {
+        update: feed.update,
+        end: (full: string, at: Box | null) => {
+          box = at
+          if (gen === speakGenRef.current) setFocus(at)
+          feed.end(full)
+        },
+      }
+    },
+    [engine, rate, currentSpeaker, azureVoice],
+  )
+
   /** 次に読む部分の声を先に作っておく（ページを通して読むとき、まとまりの間を空けないため） */
   const prepareParts = useCallback(
     (segments: Segment[]) => prefetchSpeech(joinSegments(segments).joined, { engine, rate, speaker: currentSpeaker, azureVoice }),
@@ -1059,6 +1102,8 @@ export default function App() {
       const item = cur && cur.pageNumber === n && cur.box.left >= 0 ? items[locate(items, cur.box)] : undefined
       const images = item ? await captureRegion(p, item.box) : await capturePage(p)
       const history = askHistoryRef.current.pageNumber === n ? askHistoryRef.current.turns : []
+      // 答えは書いている途中から届くので、届いた文から読み始める（全部そろうのを待たない）
+      const voice: { current: ReturnType<typeof sayStreaming> | null } = { current: null }
       const res = await askAbout(
         {
           ...images,
@@ -1068,6 +1113,13 @@ export default function App() {
           history,
         },
         controller.signal,
+        (soFar) => {
+          if (controller.signal.aborted) return
+          setText(`質問：${question}\n\n${soFar}`)
+          // 声が出始めたら、「考え中」の光を消す
+          voice.current ??= sayStreaming(startedAt, () => setAsking((a) => (a === 'thinking' ? 'idle' : a)))
+          voice.current.update(soFar)
+        },
       )
       if (controller.signal.aborted) return
       askHistoryRef.current = { pageNumber: n, turns: [...history, { question, answer: res.answer }].slice(-4) }
@@ -1075,7 +1127,8 @@ export default function App() {
       setSelection(null)
       setHighlights(res.box ? [res.box] : [])
       setResult({ source: 'answer', ms: performance.now() - startedAt })
-      sayParts([{ text: res.answer, box: res.box }], startedAt)
+      if (voice.current) voice.current.end(res.answer, res.box)
+      else sayParts([{ text: res.answer, box: res.box }], startedAt)
     } catch (err) {
       fail(controller, err)
     } finally {
