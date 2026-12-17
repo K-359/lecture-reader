@@ -75,12 +75,23 @@ export function paintPage(
 ): { promise: Promise<void>; cancel: () => void } {
   const offscreen = document.createElement('canvas')
   const task = renderPage(page, offscreen, pixelWidth)
-  const promise = task.promise.then(() => {
-    canvas.width = offscreen.width
-    canvas.height = offscreen.height
-    canvas.getContext('2d')?.drawImage(offscreen, 0, 0)
-  })
+  const promise = task.promise
+    .then(() => {
+      canvas.width = offscreen.width
+      canvas.height = offscreen.height
+      canvas.getContext('2d')?.drawImage(offscreen, 0, 0)
+    })
+    .finally(() => releaseCanvas(offscreen))
   return { promise, cancel: () => task.cancel() }
+}
+
+/**
+ * canvas の画素のメモリをすぐ手放す。iPad の Safari は canvas の画素のメモリをなかなか片付けず、
+ * 合計が上限を超えると、新しい canvas が描けなくなったり、重くなったりする
+ */
+export function releaseCanvas(canvas: HTMLCanvasElement) {
+  canvas.width = 0
+  canvas.height = 0
 }
 
 export function isCancelled(error: unknown): boolean {

@@ -659,12 +659,15 @@ export default function App() {
     flip.next = null
     flip.task?.cancel()
     flip.task = null
-    const task = paintPage(page, canvas, cssWidth * dpr * renderScale)
+    // 画面の解像度どおりに描くと、大きく拡大したときに canvas が上限（iPad の Safari は 1 枚およそ 1,670 万画素）を超えて
+    // 描けなくなったり、表示が崩れたり、重くなったりする。上限より小さい画素数までにとどめる（そのぶん少し粗くなる）
+    const pixelWidth = Math.min(cssWidth * dpr * renderScale, Math.sqrt(MAX_CANVAS_PIXELS / aspect))
+    const task = paintPage(page, canvas, pixelWidth)
     task.promise.catch((e: unknown) => {
       if (!isCancelled(e)) setStatus({ kind: 'error', message: 'ページを表示できませんでした。' })
     })
     return () => task.cancel()
-  }, [page, cssWidth, viewerWidth, renderScale, dpr, flipping])
+  }, [page, cssWidth, viewerWidth, renderScale, dpr, aspect, flipping])
 
   const stop = useCallback(() => {
     speakGenRef.current++
@@ -1845,7 +1848,11 @@ export default function App() {
       }}
     >
       {/* 質問の答えを考えている間、画面の外枠を光らせる */}
-      <div className={`thinking-glow ${asking === 'thinking' ? 'on' : ''}`} aria-hidden="true" />
+      <div className={`thinking-glow ${asking === 'thinking' ? 'on' : ''}`} aria-hidden="true">
+        <span className="glow-ring r0" />
+        <span className="glow-ring r1" />
+        <span className="glow-ring r2" />
+      </div>
       <input
         ref={fileInputRef}
         type="file"

@@ -1,4 +1,4 @@
-import { renderPage, type PDFPageProxy } from './pdf'
+import { releaseCanvas, renderPage, type PDFPageProxy } from './pdf'
 import type { Box } from './textLayer'
 
 /** VLM に送るために高解像度で描くときのページの横幅（ピクセル） */
@@ -19,15 +19,21 @@ export type CapturedImages = {
   pageHeight: number
 }
 
-// 同じページを何度もクリックしたときに描き直さないよう、最後に描いたページだけ覚えておく
-let cached: { page: PDFPageProxy; canvas: HTMLCanvasElement } | null = null
+/**
+ * 同じページを何度もクリックしたときに描き直さないよう、最近描いた 2 ページを覚えておく
+ * （読んでいるページと、先読みしている次のページを行き来しても、そのたびに描き直さない）
+ */
+const CACHE_PAGES = 2
+let cached: { page: PDFPageProxy; canvas: Promise<HTMLCanvasElement> }[] = []
 
-async function hiResCanvas(page: PDFPageProxy): Promise<HTMLCanvasElement> {
-  if (cached?.page === page) return cached.canvas
+function hiResCanvas(page: PDFPageProxy): Promise<HTMLCanvasElement> {
+  const hit = cached.find((c) => c.page === page)
+  if (hit) return hit.canvas
   const canvas = document.createElement('canvas')
-  await renderPage(page, canvas, HI_RES_WIDTH).promise
-  cached = { page, canvas }
-  return canvas
+  const promise = renderPage(page, canvas, HI_RES_WIDTH).promise.then(() => canvas)
+  cached = [{ page, canvas: promise }, ...cached].slice(0, CACHE_PAGES)
+  promise.catch(() => (cached = cached.filter((c) => c.canvas !== promise)))
+  return promise
 }
 
 /** クリック位置の印。どんな背景でも見えるよう、白い縁取りの上に赤い円を重ねる */
@@ -58,8 +64,11 @@ function drawRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number
   ctx.restore()
 }
 
+/** JPEG の base64 にする。作るためだけの canvas なので、そのあとすぐメモリを手放す */
 function toJpegBase64(canvas: HTMLCanvasElement): string {
-  return canvas.toDataURL('image/jpeg', 0.88).split(',')[1]
+  const data = canvas.toDataURL('image/jpeg', 0.88).split(',')[1]
+  releaseCanvas(canvas)
+  return data
 }
 
 /** src の (sx, sy, sw, sh) を、長い辺が MAX_SIDE 以下になるように新しい canvas へ写す */
@@ -97,12 +106,8 @@ export async function captureAround(page: PDFPageProxy, x: number, y: number): P
   const detail = copyRegion(src, dx, dy, dw, dh)
   drawMarker(detail.ctx, (px - dx) * detail.scale, (py - dy) * detail.scale, W * 0.035 * detail.scale)
 
-  return {
-    pageImage: toJpegBase64(whole.canvas),
-    detailImage: toJpegBase64(detail.canvas),
-    pageWidth: whole.canvas.width,
-    pageHeight: whole.canvas.height,
-  }
+  const { width: pageWidth, height: pageHeight } = whole.canvas
+  return { pageImage: toJpegBase64(whole.canvas), detailImage: toJpegBase64(detail.canvas), pageWidth, pageHeight }
 }
 
 /** 選んだ範囲の周りに足す余白（ページの幅に対する割合）。範囲の端にかかった文字も読めるように */
@@ -140,17 +145,14 @@ export async function captureRegion(page: PDFPageProxy, box: Box): Promise<Captu
     line * detail.scale,
   )
 
-  return {
-    pageImage: toJpegBase64(whole.canvas),
-    detailImage: toJpegBase64(detail.canvas),
-    pageWidth: whole.canvas.width,
-    pageHeight: whole.canvas.height,
-  }
+  const { width: pageWidth, height: pageHeight } = whole.canvas
+  return { pageImage: toJpegBase64(whole.canvas), detailImage: toJpegBase64(detail.canvas), pageWidth, pageHeight }
 }
 
 /** ページ全体の画像（印なし）。順に読むときに、ページの図の範囲を AI に聞くのに使う */
 export async function capturePage(page: PDFPageProxy): Promise<{ pageImage: string; pageWidth: number; pageHeight: number }> {
   const src = await hiResCanvas(page)
   const whole = copyRegion(src, 0, 0, src.width, src.height)
-  return { pageImage: toJpegBase64(whole.canvas), pageWidth: whole.canvas.width, pageHeight: whole.canvas.height }
+  const { width: pageWidth, height: pageHeight } = whole.canvas
+  return { pageImage: toJpegBase64(whole.canvas), pageWidth, pageHeight }
 }
