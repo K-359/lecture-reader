@@ -602,7 +602,11 @@ export default function App() {
   const pageFits = cssWidth <= viewerSize.width + 1 && cssHeight <= viewerSize.height + 1
   const viewerWidth = viewerSize.width
 
-  // 下の帯が1段に収まるかを、描いたあとに測る。1段で収まらなければ2段に、2段のときに1段で収まる幅になったら1段に戻す
+  // 下の帯が1段に収まるかを、描いたあとに測る。1段で収まらなければ2段にする。
+  // 2段のときは帯が低くなってボタンも小さくなるので、2段のまま測ると「1段に収まる」と見えてしまい、
+  // 1段と2段を行き来し続ける（画面が固まって落ちる）。そこで、1段のときに測った幅を覚えておき、それと比べて戻す。
+  // 画面の大きさやページなど、ボタンの大きさが変わりうるときは、もう一度1段から測り直す
+  const oneRowNeedRef = useRef<{ key: string; need: number } | null>(null)
   useLayoutEffect(() => {
     const bar = edgeBarRef.current
     if (!bar) return
@@ -614,9 +618,15 @@ export default function App() {
       gap * Math.max(0, groups.length - 1) +
       parseFloat(style.paddingLeft) +
       parseFloat(style.paddingRight)
-    const next = oneRow > bar.clientWidth + 1 ? 2 : 1
-    if (next !== barRows) setBarRows(next)
-  }, [barRows, windowSize, doc, page, pageNumber, chromeHidden])
+    const key = `${windowSize.width}x${windowSize.height}|${aspect}|${pageNumber}|${doc?.numPages ?? 0}|${chromeHidden}`
+    if (barRows === 1) {
+      oneRowNeedRef.current = { key, need: oneRow }
+      if (oneRow > bar.clientWidth + 1) setBarRows(2)
+      return
+    }
+    const known = oneRowNeedRef.current
+    if (!known || known.key !== key || known.need <= bar.clientWidth + 1) setBarRows(1)
+  }, [barRows, windowSize, doc, page, pageNumber, aspect, chromeHidden])
   /** カメラで寄るときは、拡大してもぼやけないよう、そのぶん細かく描いておく */
   const cameraOn = autoZoom && pageFits
   const dpr = window.devicePixelRatio || 1
