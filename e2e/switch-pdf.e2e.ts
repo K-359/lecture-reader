@@ -86,7 +86,8 @@ for (const [what, name] of [['壊れた PDF', 'broken.pdf'], ['PDF でないフ�
     await app.open(Buffer.from('これは PDF ではありません'), name, false)
     await expect.poll(async () => (await app.state()).badges.join()).toContain('PDF')
     await wait(300)
-    expect((await app.heard()).filter((h) => h.end === null)).toEqual([])
+    // 鳴っているのは、失敗のお知らせだけ
+    expect((await app.heard()).filter((h) => h.end === null && h.text.includes('あの'))).toEqual([])
     // 前の PDF は開いたままなので、また読める
     await app.next()
     await app.waitHeard('項目その二です。')

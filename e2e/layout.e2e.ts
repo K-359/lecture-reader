@@ -1,7 +1,7 @@
-import { type AppDriver, expect, ndjson, test, known } from '../support/app.ts'
-import { makePdf, pdfs } from '../support/pdfs.ts'
+import { type AppDriver, expect, ndjson, test } from './support/app.ts'
+import { makePdf, pdfs } from './support/pdfs.ts'
 
-// 画面の大きさ・拡大・指とマウスの不具合（確定したもの）。直ったら known() を外す
+// 画面の大きさ・拡大・指とマウスで、前に見つけて直した不具合
 
 /** 右下に 1 文だけあるスライド（読むと画面が右下へ寄る） */
 const cornerPdf = () => makePdf([{ items: [{ text: '左上の見出し', x: 60, y: 40, size: 36 }, { text: '右下にある短い文です。', x: 640, y: 440 }] }])
@@ -34,7 +34,6 @@ const resize = async (app: AppDriver, width: number, height: number) => {
 const hide = (app: AppDriver) => app.button('隠す（スペース）').click()
 
 test('layout-1: 囲んでいる間に声が終わって画面が戻っても、囲み始めた場所から囲まれる', async ({ app }) => {
-  known()
   await app.fake((e) => (e.charMs = 200))
   await app.open(cornerPdf(), 'c.pdf')
   await hide(app)
@@ -61,7 +60,6 @@ test('layout-1: 囲んでいる間に声が終わって画面が戻っても、�
 })
 
 test('layout-2: 画面分割の幅でも、下の帯のボタンが全部画面の中にある', async ({ app }) => {
-  known()
   await app.open(pdfs.a(), 'a.pdf')
   await hide(app)
   // 横向きの iPad を半分に分けた幅（iPad Air 585・iPad mini 561・古い iPad 507）と、3 分の 1（375）
@@ -72,7 +70,6 @@ test('layout-2: 画面分割の幅でも、下の帯のボタンが全部画面�
 })
 
 test('layout-3: 画面分割や表示の拡大で狭くても、開いた直後に PDF が見える', async ({ app }) => {
-  known()
   // iPad の半分の幅と、Mac（1440×900）でブラウザの表示を 200% にしたとき
   for (const [w, h] of [[590, 820], [720, 450]]) {
     await resize(app, w, h)
@@ -83,7 +80,6 @@ test('layout-3: 画面分割や表示の拡大で狭くても、開いた直後�
 })
 
 test('layout-4: ボタンが 1 列に並ぶなら、下の帯は 1 段分の高さにする', async ({ app }) => {
-  known()
   await app.open(pdfs.a(), 'a.pdf')
   await hide(app)
   for (const [w, h] of [[1180, 820], [1133, 744]]) {
@@ -100,7 +96,6 @@ test('layout-4: ボタンが 1 列に並ぶなら、下の帯は 1 段分の高�
 })
 
 test('layout-5: 押した指が少し（12px）すべっても、押した所の文を読む', async ({ app }) => {
-  known()
   await app.open(pdfs.a(), 'a.pdf')
   await hide(app)
   await app.page.waitForTimeout(300)
@@ -125,7 +120,6 @@ test('layout-5: 押した指が少し（12px）すべっても、押した所の
 })
 
 test('layout-6: 文の上をまっすぐ横へなぞっても、何かが読まれる', async ({ app }) => {
-  known()
   // 本物のサーバーと同じ検査をする（幅か高さが 0 の範囲は断る。server/app.ts の isExplainTarget）
   app.api.set('/api/explain', (c) => {
     const t = c.body.target
@@ -142,7 +136,6 @@ test('layout-6: 文の上をまっすぐ横へなぞっても、何かが読ま�
 })
 
 test('layout-7: 拡大して見ていた場所が、メニューを出して隠したあとも見える', async ({ app }) => {
-  known()
   await app.open(pdfs.a(), 'a.pdf')
   await hide(app)
   await app.page.waitForTimeout(300)
@@ -171,7 +164,6 @@ test('layout-7: 拡大して見ていた場所が、メニューを出して隠�
 })
 
 test('layout-8: つまみや声の一覧にフォーカスがあっても、Esc で読み上げが止まる', async ({ app }) => {
-  known()
   await app.fake((e) => (e.charMs = 400))
   await app.open(pdfs.a(), 'a.pdf')
   for (const [name, target] of [['速さのつまみ', app.page.locator('.rate input').last()], ['声の一覧', app.page.getByLabel('Azure の声')]] as const) {
@@ -186,7 +178,6 @@ test('layout-8: つまみや声の一覧にフォーカスがあっても、Esc 
 })
 
 test('layout-9・10: CLAUDE.md の数値の決まり（押せるもの 56px 以上・文字 22px 以上）', async ({ app }) => {
-  known()
   app.api.set('/api/explain', { status: 500, body: { error: '読み取りに失敗しました。' } })
   await app.open(pdfs.a(), 'a.pdf')
   const small = await app.page.evaluate(() =>

@@ -1,11 +1,7 @@
-import { expect, test, known } from '../support/app.ts'
-import { makePdf, sample, slide, type Item } from '../support/pdfs.ts'
+import { expect, test } from './support/app.ts'
+import { makePdf, sample, slide, type Item } from './support/pdfs.ts'
 
-/**
- * PDF から文字を取り出す所・読む順番の、まだ直していない不具合。
- * どれも正しい動きを書いてあるので、今は失敗する。直ったら、そのテストの known() を外す。
- * RAW=1 を付けて動かすと、known() なしの本当の失敗の理由が見える。
- */
+// PDF から文字を取り出す所・読む順番で、前に見つけて直した不具合
 
 const t = (text: string, x: number, y: number, size = 24): Item => ({ text, x, y, size })
 const title = (s: string) => t(s, 60, 40, 36)
@@ -19,7 +15,6 @@ async function said(app: any, act: () => Promise<unknown>) {
   await app.waitQuiet()
   const text = (await app.heard()).slice(from).map((h: any) => h.text).join('｜')
   const ai = app.api.calls.slice(calls).map((c: any) => c.path).filter((p: string) => !p.startsWith('/api/tts'))
-  if (process.env.RAW === '1') console.log(`@@ ${JSON.stringify(text)} ${JSON.stringify(ai)}`)
   return { text, ai }
 }
 
@@ -31,7 +26,6 @@ test.beforeEach(async ({ app }) => {
 })
 
 test('pdf-4 ①②③ の項目を、1 つずつに分けて読む', async ({ app }) => {
-  known()
   await app.open(makePdf([{ items: [title('手順'), t('①入力を読む', 60, 160), t('②合計を計算する', 60, 198), t('③3つの値を出力する', 60, 236)] }]))
   const { text } = await said(app, () => app.press(0.15, 0.465))
   expect.soft(text).toContain('つの値を出力する')
@@ -40,7 +34,6 @@ test('pdf-4 ①②③ の項目を、1 つずつに分けて読む', async ({ ap
 })
 
 test('pdf-5 if や int だけの行を、文字化けとみなさずそのまま読む', async ({ app }) => {
-  known()
   await app.open(makePdf([{ items: [title('予約語の一覧'), t('if', 60, 160), t('int', 60, 260), t('while', 60, 360)] }]))
   // while（5 文字）は今もそのまま読める。同じように読めるはず
   expect((await said(app, () => app.press(0.08, 0.69))).ai).not.toContain('/api/read')
@@ -49,7 +42,6 @@ test('pdf-5 if や int だけの行を、文字化けとみなさずそのまま
 })
 
 test('pdf-6 「長」が部首の文字（⻑ U+2ED1）で入っていても、文字データをそのまま読む', async ({ app }) => {
-  known()
   const pdf = sample('figures')
   await app.open(pdf)
   const at = await app.page.evaluate(async (b64) => {
@@ -69,7 +61,6 @@ test('pdf-6 「長」が部首の文字（⻑ U+2ED1）で入っていても、�
 })
 
 test('pdf-8 文字のないページに来ても、もう一度 ▼ を押せば次のページへ進む', async ({ app }) => {
-  known()
   await app.open(makePdf([slide('空', 1), { items: [] }, slide('空', 3)]))
   await said(app, () => app.press(0.2, 0.59)) // 1 ページ目の最後の項目
   expect((await said(app, () => app.next())).text).toContain('2ページ目です')
@@ -77,7 +68,6 @@ test('pdf-8 文字のないページに来ても、もう一度 ▼ を押せば
 })
 
 test('pdf-9 下に絵が敷いてある文も、▼ で読む', async ({ app }) => {
-  known()
   await app.open(
     makePdf([{ items: [title('枠つきの見出し'), { image: [50, 130, 860, 300], gray: 1 }, t('・枠の中の大事な文その一です。', 80, 170), t('・枠の中の大事な文その二です。', 80, 260), t('枠の下の文です。', 60, 470)] }]),
   )
@@ -88,7 +78,6 @@ test('pdf-9 下に絵が敷いてある文も、▼ で読む', async ({ app }) 
 })
 
 test('pdf-10 段の間が 1 文字ぶんほどの 2 段組みで、左右の段の行をつなげない', async ({ app }) => {
-  known()
   // 論文でよくある形: 10pt の字、段の間 12pt。左右の行の高さは 3pt ずれている
   const EN = ['alpha process waits for a while', 'and another process then starts', 'to use the shared memory region', 'so both of them can go on later']
   const items = [t('A Paper Title', 220, 40, 20), ...EN.flatMap((s, i) => [t(`LEFT ${s}`, 60, 120 + i * 12, 10), t(`RIGHT ${s}`, 60 + 36 * 5 + 12, 123 + i * 12, 10)])]
@@ -99,7 +88,6 @@ test('pdf-10 段の間が 1 文字ぶんほどの 2 段組みで、左右の段�
 })
 
 test('pdf-11 左右 2 列の箇条書きを、左の列を読み終えてから右の列へ進む', async ({ app }) => {
-  known()
   // 題が右の列の上まで伸びている、ふつうの「2 つのコンテンツ」のスライド。列の間は 100pt、行の間は 14pt
   const items = [t('二つのスケジューリング方式の特徴を比べる', 60, 30, 36), ...[1, 2, 3].flatMap((i) => [t(`・左の${i}つ目の特徴を書く`, 60, 90 + i * 40), t(`・右の${i}つ目の特徴を書く`, 500, 90 + i * 40)])]
   await app.open(makePdf([{ items }]))
@@ -109,7 +97,6 @@ test('pdf-11 左右 2 列の箇条書きを、左の列を読み終えてから�
 })
 
 test('pdf-13 パスワード付きの PDF は、パスワードのせいで開けないと分かる', async ({ app }) => {
-  known()
   await app.open(Buffer.from(LOCKED, 'base64'), 'locked.pdf', false)
   await expect.poll(async () => (await app.state()).badges.join()).toContain('開けません') // 開けないこと自体は今も出る
   const s = await app.state()
@@ -117,7 +104,6 @@ test('pdf-13 パスワード付きの PDF は、パスワードのせいで開�
 })
 
 test('pdf-14 書き方の説明「for (初期化; 条件式; 更新式)」の日本語を、1 字ずつに切らない', async ({ app }) => {
-  known()
   await app.open(makePdf([{ items: [title('くり返しの書き方'), t('for (初期化; 条件式; 更新式)', 60, 200)] }]))
   const { text } = await said(app, () => app.press(0.15, 0.4))
   expect(text).toContain('フォー')
@@ -125,7 +111,6 @@ test('pdf-14 書き方の説明「for (初期化; 条件式; 更新式)」の日
 })
 
 test("pdf-15 コードの '\\0' を、バックスラッシュも名前で読む", async ({ app }) => {
-  known()
   await app.open(makePdf([{ items: [title('文字列の終わり'), t("s[3] = '\\0';", 60, 200)] }]))
   const { text } = await said(app, () => app.press(0.1, 0.4))
   expect(text).toContain('セミコロン')

@@ -1,7 +1,7 @@
-import { expect, ndjson, test, type AppDriver, known } from '../support/app.ts'
-import { pdfs } from '../support/pdfs.ts'
+import { expect, ndjson, test, type AppDriver } from './support/app.ts'
+import { pdfs } from './support/pdfs.ts'
 
-// 見つけてあるが、まだ直していない不具合（通信・AI・マイク・保存の失敗）。直ったら known() を外す
+// 通信・AI・マイク・保存の失敗で、前に見つけて直した不具合
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const ask = (app: AppDriver) => app.page.locator('.btn.ask')
@@ -22,7 +22,6 @@ const leaveAndReturn = async (app: AppDriver) => {
 const IMAGE = { left: 0.5625, top: 0.26, right: 0.9375, bottom: 0.74 }
 
 test('failure-3: 答えの途中で失敗しても、声が出ている間は止められ、標準の声でも届いた分を読む', async ({ app }) => {
-  known()
   app.api.set('/api/ask', {
     chunks: [
       { data: ndjson({ type: 'answer', text: '一つ目の答えの文を、少し長めに書いておきます。' }) },
@@ -50,7 +49,6 @@ test('failure-3: 答えの途中で失敗しても、声が出ている間は止
 })
 
 test('failure-4: 電波がないときのお知らせが日本語で分かる', async ({ app, page }) => {
-  known()
   await app.open(pdfs.scan(), 'scan.pdf')
   await page.context().setOffline(true)
   await app.press(0.5, 0.5)
@@ -62,7 +60,6 @@ test('failure-4: 電波がないときのお知らせが日本語で分かる', 
 })
 
 test('failure-6: 図の一部を囲んで聞いたあとでも、図の余白を押せば図全体の説明を聞ける', async ({ app }) => {
-  known()
   app.api.set('/api/explain', (c) => {
     const t = c.body.target
     const s =
@@ -81,7 +78,6 @@ test('failure-6: 図の一部を囲んで聞いたあとでも、図の余白を
 })
 
 test('failure-7: 録音の途中でマイクが切れても、「考え中」のまま固まらない', async ({ app, page }) => {
-  known()
   // 標準の動き: 音の元（トラック）が切れると、録音は自分で止まって inactive になり、そのあとの stop() は何もしない
   await page.evaluate(() => {
     const w = window as any
@@ -109,7 +105,6 @@ test('failure-7: 録音の途中でマイクが切れても、「考え中」の
 })
 
 test('failure-8: 保存場所とのつながりが切れても、覚えた図の説明を使い続ける', async ({ app, page }) => {
-  known()
   await page.addInitScript(() => {
     const open = IDBFactory.prototype.open
     IDBFactory.prototype.open = function (name: string, version?: number) {
@@ -146,7 +141,6 @@ test('failure-8: 保存場所とのつながりが切れても、覚えた図の
 })
 
 test('failure-10: くわしい説明が届く前に図をもう一度押しても、届いたらくわしい説明を読む', async ({ app }) => {
-  known()
   app.api.set('/api/explain', () => {
     const s = { kind: 'diagram', summary: '図のひとことです。', bbox: IMAGE }
     return { chunks: [{ data: ndjson({ type: 'summary', ...s }) }, { wait: 2500, data: ndjson({ type: 'done', ...s, steps: [{ text: 'くわしい説明です。', box: null }] }) }] }
@@ -160,7 +154,6 @@ test('failure-10: くわしい説明が届く前に図をもう一度押して�
 })
 
 test('failure-11: 声を作っている間に同じ所をもう一度押しても、いつもの声で読む', async ({ app }) => {
-  known()
   app.api.set('/api/tts', (c) => ({
     delay: 500,
     headers: { 'Content-Type': 'audio/mpeg', 'X-TTS-Engine': 'azure' },
@@ -173,4 +166,31 @@ test('failure-11: 声を作っている間に同じ所をもう一度押して�
   await app.waitHeard('あの1ページの項目その一です。')
   await app.waitQuiet()
   expect((await app.heard()).map((h) => h.by), '読んだ声').toEqual(['server'])
+})
+
+test('失敗のお知らせは、読んでいる声が終わってから言う（割り込まない）。止めたら言わない', async ({ app }) => {
+  await app.fake((e) => { e.charMs = 100 })
+  const s = { kind: 'diagram', summary: '左から右へ三つの箱がつながる図です。', bbox: IMAGE }
+  app.api.set('/api/explain', { chunks: [{ data: ndjson({ type: 'summary', ...s }) }, { wait: 500, data: ndjson({ type: 'error', error: '図の説明を作れませんでした。' }) }] })
+  await app.open(pdfs.withImage(), 'image.pdf')
+  await app.press(0.75, 0.5)
+  await app.waitHeard('図の説明を作れませんでした。')
+  expect((await app.heard()).map((h) => [h.text, h.cut])).toContainEqual(['左から右へ三つの箱がつながる図です。', false])
+  await app.waitQuiet()
+  await app.fake((e) => { e.heard.length = 0 })
+  await app.press(0.75, 0.5)
+  await expect(app.page.locator('.badge.error')).toBeVisible()
+  await stop(app).click()
+  await wait(1500)
+  expect(await app.heardText()).not.toContain('作れませんでした')
+})
+
+test('くわしい説明を待っている間に失敗したら、そう言ってから次へ進む（通して読む）', async ({ app }) => {
+  await app.page.evaluate(() => { localStorage.setItem('autoRead', 'on'); localStorage.setItem('autoDetail', 'on') })
+  await app.page.reload()
+  const s = { kind: 'diagram', summary: '図です。', bbox: IMAGE }
+  app.api.set('/api/explain', { chunks: [{ data: ndjson({ type: 'summary', ...s }) }, { wait: 1500, data: ndjson({ type: 'error', error: '図の説明を作れませんでした。' }) }] })
+  await app.open(pdfs.withImage(), 'image.pdf')
+  await app.press(0.75, 0.5)
+  await app.waitHeard(/図です。｜.*作れませんでした。｜./)
 })

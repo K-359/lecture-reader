@@ -1,7 +1,7 @@
-import { expect, ndjson, test, type AppDriver, known } from '../support/app.ts'
-import { pdfs } from '../support/pdfs.ts'
+import { expect, ndjson, test, type AppDriver } from './support/app.ts'
+import { pdfs } from './support/pdfs.ts'
 
-// 見つけてあるが、まだ直していない不具合（読み上げ・質問の流れ）。直ったら known() を外す
+// 読み上げ・質問の流れで、前に見つけて直した不具合
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const mic = (app: AppDriver) => app.page.evaluate(() => (window as any).__e2e.mic as { asked: number; recording: number; released: number })
@@ -14,7 +14,6 @@ const recording = async (app: AppDriver) => {
 }
 
 test('flow-4: 録音中に画面を押して読み始めたら、録音をやめる', async ({ app }) => {
-  known()
   await app.fake((e) => { e.charMs = 200 })
   await app.open(pdfs.a(), 'a.pdf')
   await recording(app)
@@ -25,7 +24,6 @@ test('flow-4: 録音中に画面を押して読み始めたら、録音をやめ
 })
 
 test('flow-5: 録音中は「止める」で録音をやめられ、何も送らない', async ({ app }) => {
-  known()
   await app.open(pdfs.a(), 'a.pdf')
   await recording(app)
   await expect(stop(app), '録音中の「止める」').toBeEnabled({ timeout: 1500 })
@@ -36,7 +34,6 @@ test('flow-5: 録音中は「止める」で録音をやめられ、何も送ら
 })
 
 test('flow-6: マイクの準備中に「質問」を 2 回押しても、録音は 1 つだけ', async ({ app }) => {
-  known()
   await app.fake((e) => { e.mic.delay = 600 })
   await app.open(pdfs.a(), 'a.pdf')
   await ask(app).tap()
@@ -51,7 +48,6 @@ test('flow-6: マイクの準備中に「質問」を 2 回押しても、録音
 })
 
 test('flow-7: マイクの準備中に別の所を読み始めたら、あとから録音を始めない', async ({ app }) => {
-  known()
   await app.fake((e) => { e.mic.delay = 600; e.charMs = 200 })
   await app.open(pdfs.a(), 'a.pdf')
   await ask(app).tap()
@@ -62,7 +58,6 @@ test('flow-7: マイクの準備中に別の所を読み始めたら、あとか
 })
 
 test('flow-8: 質問には、直前まで聞いていた文を添える', async ({ app }) => {
-  known()
   await app.open(pdfs.a(), 'a.pdf')
   await app.press(0.2, 0.33, { touch: true })
   await app.waitHeard('あの1ページの項目その一です。')
@@ -74,7 +69,6 @@ test('flow-8: 質問には、直前まで聞いていた文を添える', async 
 })
 
 test('flow-10: 続きの作成に失敗しても、声が出ている間は「止める」が押せる', async ({ app }) => {
-  known()
   await app.fake((e) => { e.charMs = 200 })
   const s = { kind: 'diagram', summary: '左から右へ三つの箱が矢印でつながる流れの図です。', bbox: { left: 0.5, top: 0.2, right: 0.95, bottom: 0.8 } }
   app.api.set('/api/explain', { chunks: [{ data: ndjson({ type: 'summary', ...s }) }, { wait: 1200, data: ndjson({ type: 'error', error: '図の説明を作れませんでした。' }) }] })
@@ -87,7 +81,6 @@ test('flow-10: 続きの作成に失敗しても、声が出ている間は「�
 })
 
 test('flow-11: 押して読むだけなら、図の範囲を AI に聞かない（README）', async ({ app }) => {
-  known()
   await app.open(pdfs.a(), 'a.pdf')
   await app.press(0.2, 0.33, { touch: true })
   await app.waitHeard('あの1ページの項目その一です。')

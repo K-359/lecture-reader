@@ -1,8 +1,7 @@
-import { test, expect, type AppDriver, known } from '../support/app.ts'
-import { pdfs } from '../support/pdfs.ts'
+import { test, expect, type AppDriver } from './support/app.ts'
+import { pdfs } from './support/pdfs.ts'
 
-/** 「a11y」領域で確かめた不具合。今は失敗する（直ったら、そのテストの known() を外す）。
- * RAW=1 を付けて動かすと、known() なしの出力（どこで落ちているか）が見える */
+// 見えにくい人の使いやすさで、前に見つけて直した不具合
 
 const nd = (...lines: object[]) => lines.map((l) => JSON.stringify(l) + '\n').join('')
 const forget = (app: AppDriver) => app.fake((e) => void (e.heard.length = 0))
@@ -10,6 +9,7 @@ const heardCount = async (app: AppDriver) => (await app.heard()).length
 const fullscreen = async (app: AppDriver) => {
   await app.button('隠す（スペース）').click()
   expect((await app.state()).chromeHidden).toBe(true)
+  await app.page.waitForTimeout(300) // PDF の大きさが変わり終わるまで
 }
 /** 下の欄のうち、実際に枠の中に見えている文字 */
 const seenText = (app: AppDriver) =>
@@ -30,7 +30,6 @@ const seenText = (app: AppDriver) =>
   })
 
 test('a11y-1 失敗したことを、声でも伝える', async ({ app }) => {
-  known()
   const { api, page } = app
   await app.open(pdfs.withImage(), 'image.pdf')
   await fullscreen(app)
@@ -64,7 +63,6 @@ test('a11y-1 失敗したことを、声でも伝える', async ({ app }) => {
 })
 
 test('a11y-4 質問の答えを読んでいる間、その答えの文字が下の欄に見える', async ({ app }) => {
-  known()
   app.api.set('/api/ask', { chunks: [{ data: nd({ type: 'answer', text: 'スライドの見出しです。' }) }, { wait: 50, data: nd({ type: 'done', answer: 'スライドの見出しです。', box: null }) }] })
   await app.open(pdfs.a(), 'a.pdf')
   await app.fake((e) => void (e.charMs = 250))
@@ -77,7 +75,6 @@ test('a11y-4 質問の答えを読んでいる間、その答えの文字が下�
 })
 
 test('a11y-5 下の欄を送ったあとに別の所を押すと、新しい文が頭から見える', async ({ app }) => {
-  known()
   const long = (head: string) => `${head}の最初の行です。${`${head}の続きの文が入ります。`.repeat(14)}`
   app.api.set('/api/read', (_c, nth) => ({ body: { text: long(nth === 0 ? '一回目' : '二回目') } }))
   await app.open(pdfs.scan(), 's.pdf')
@@ -95,7 +92,6 @@ test('a11y-5 下の欄を送ったあとに別の所を押すと、新しい文�
 })
 
 test('a11y-9 全画面で ▼ の返事を待っている間、待っていることが分かる', async ({ app }) => {
-  known()
   app.api.set('/api/figures', { delay: 3000, body: { figures: [], summary: '' } })
   await app.open(pdfs.a(), 'a.pdf')
   await fullscreen(app)

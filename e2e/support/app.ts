@@ -130,9 +130,3 @@ export const test = base.extend<{ app: AppDriver }, { mockServer: MockApi }>({
     await provide(app)
   },
 })
-
-/**
- * 見つけてあるが、まだ直していない不具合のテストの 1 行目に書く。失敗するのが「想定どおり」になり、直ると赤くなって知らせる
- * （直ったら、この行を外す）。RAW=1 を付けて動かすと、本当の失敗の理由が見える
- */
-export const known = () => test.fail(process.env.RAW !== '1', '直ったら known() を外す')

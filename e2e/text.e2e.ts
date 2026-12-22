@@ -15,7 +15,6 @@ async function said(app: any, act: () => Promise<unknown>) {
   await app.waitQuiet()
   const text = (await app.heard()).slice(from).map((h: any) => h.text).join('｜')
   const ai = app.api.calls.slice(calls).map((c: any) => c.path).filter((p: string) => !p.startsWith('/api/tts'))
-  if (process.env.RAW === '1') console.log(`@@ ${JSON.stringify(text)} ${JSON.stringify(ai)}`)
   return { text, ai }
 }
 
