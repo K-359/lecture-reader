@@ -1,0 +1,6 @@
+{
+  "extends": "../tsconfig.server.json",
+  "compilerOptions": { "lib": ["ES2023", "DOM", "DOM.Iterable"], "types": ["node", "vite/client"], "jsx": "react-jsx", "noUnusedLocals": false },
+  "include": ["."],
+  "exclude": [".dist", ".vite", ".results"]
+}
