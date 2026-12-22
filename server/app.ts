@@ -52,7 +52,39 @@ export const NO_KEY_MESSAGE = 'APIキーが設定されていません。ANTHROP
 export const describeSettings = () => `model: ${model()}, effort: ${effort()}, thinking: ${thinkingOn() ? 'on' : 'off'}`
 
 let anthropic: Anthropic | null = null
-const client = () => (anthropic ??= new Anthropic())
+/**
+ * AI の返事をこの時間（ミリ秒）待って来なければ、1 回だけ頼み直し、それでも来なければ失敗として返す。
+ * SDK の既定（10 分 × 3 回）のままだと、画面が 30 分「読み取り中」のままになる
+ */
+const AI_TIMEOUT_MS = 25_000
+/** 長い返事になることがあるもの（読み方・表）は、書き終わるまで長めに待つ */
+const AI_LONG_TIMEOUT_MS = 50_000
+const client = () => (anthropic ??= new Anthropic({ timeout: AI_TIMEOUT_MS, maxRetries: 1 }))
+
+/**
+ * 少しずつ届く返事の、最初の文字を待つ。それまでに失敗したら例外。
+ * つながったまま何も届かないときも、待ち続けずにやめる（SDK の時間切れは、返事が始まるまでしか見ていない）
+ */
+function firstText(ms: ReturnType<Anthropic['messages']['stream']>): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new AiTimeoutError())
+      ms.abort()
+    }, AI_TIMEOUT_MS * 2 + 5000)
+    const settle = (then: () => void) => () => {
+      clearTimeout(timer)
+      then()
+    }
+    ms.on('text', settle(resolve))
+    ms.on('end', settle(resolve))
+    ms.on('error', (e: unknown) => settle(() => reject(e))())
+    // 自分でやめたときの失敗を、だれも受け取っていない例外にしない
+    ms.on('abort', settle(() => reject(new AiTimeoutError())))
+  })
+}
+
+class AiTimeoutError extends Error {}
+const AI_TIMEOUT_MESSAGE = 'AI の返事が来ませんでした。もう一度押してください。'
 
 export const app = new Hono()
 
@@ -220,6 +252,10 @@ function apiErrorResponse(tag: string, error: unknown): [{ error: string }, 429 
   if (error instanceof Anthropic.RateLimitError) {
     return [{ error: '混み合っています。少し待ってからもう一度押してください。' }, 429]
   }
+  if (error instanceof AiTimeoutError || error instanceof Anthropic.APIConnectionTimeoutError) {
+    console.error(`[${tag}] 返事が来ませんでした`)
+    return [{ error: AI_TIMEOUT_MESSAGE }, 502]
+  }
   if (error instanceof Anthropic.APIError) {
     console.error(`[${tag}] APIエラー ${error.status}:`, error.message)
     return [{ error: '読み取りに失敗しました。' }, 502]
@@ -383,11 +419,7 @@ app.post('/api/explain', async (c) => {
 
   // 最初の文字が届くまでに失敗したら（APIキーの間違いや混雑など）、ふつうのエラーとして返す
   try {
-    await new Promise<void>((resolve, reject) => {
-      ms.on('text', () => resolve())
-      ms.on('end', () => resolve())
-      ms.on('error', reject)
-    })
+    await firstText(ms)
   } catch (error) {
     return c.json(...apiErrorResponse('explain', error))
   }
@@ -575,11 +607,7 @@ app.post('/api/ask', async (c) => {
 
   // 最初の文字が届くまでに失敗したら（APIキーの間違いや混雑など）、ふつうのエラーとして返す
   try {
-    await new Promise<void>((resolve, reject) => {
-      ms.on('text', () => resolve())
-      ms.on('end', () => resolve())
-      ms.on('error', reject)
-    })
+    await firstText(ms)
   } catch (error) {
     return c.json(...apiErrorResponse('ask', error))
   }
@@ -687,7 +715,7 @@ app.post('/api/speech', async (c) => {
           { role: 'user', content: [imageBlock(body.pageImage), { type: 'text', text: buildSpeechPrompt(size, lines) }] },
         ],
       },
-      { signal: c.req.raw.signal },
+      { signal: c.req.raw.signal, timeout: AI_LONG_TIMEOUT_MS },
     )
     if (response.stop_reason === 'refusal') return c.json({ speech: [] })
     const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
@@ -753,7 +781,7 @@ app.post('/api/table', async (c) => {
           },
         ],
       },
-      { signal: c.req.raw.signal },
+      { signal: c.req.raw.signal, timeout: AI_LONG_TIMEOUT_MS },
     )
     if (response.stop_reason === 'refusal') return c.json({ rows: [] })
     const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
