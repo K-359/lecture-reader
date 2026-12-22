@@ -1,7 +1,8 @@
 .app {
   display: grid;
   /* 上の操作バー・PDF・読み取り欄・下の帯。下の帯は全画面のときも同じ場所に出す */
-  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  /* 画面が小さいとき（画面分割や、表示の拡大）は、PDF が見えなくならないよう、上の操作バーを縮めて中をスクロールさせる */
+  grid-template-rows: minmax(84px, auto) minmax(min(22dvh, 200px), 1fr) auto auto;
   /* 中身が広くても、画面の横幅より広げない */
   grid-template-columns: minmax(0, 1fr);
   height: 100dvh;
@@ -27,7 +28,9 @@
   justify-content: space-between;
   gap: 8px;
   box-sizing: border-box;
-  height: var(--bar-h);
+  /* 段と段の間は 6px */
+  row-gap: 6px;
+  height: calc(var(--bar-h) * var(--bar-rows, 1) - 6px * (var(--bar-rows, 1) - 1));
   padding: 6px 12px;
   background: #000;
   /* 押しやすさには高さが効くので、帯が高くなったらボタンは高くし、文字は横幅に収まる程度に少しだけ大きくする */
@@ -40,24 +43,23 @@
 }
 
 .edge-group {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   height: 100%;
   gap: 8px;
 }
 
-/* 横に収まらないときは2段にする（段ごとの高さが --bar-h）。2段目はページ送りとメニューで、右に寄せる */
-.edge-bar.two-rows {
+/* 横に収まらないときは2段か3段にする（段ごとの高さが --bar-h）。最後の段はページ送りとメニューで、右に寄せる */
+.edge-bar.rows {
   flex-wrap: wrap;
-  row-gap: 6px;
-  height: calc(var(--bar-h) * 2 - 6px);
 }
 
-.edge-bar.two-rows .edge-group {
+.edge-bar.rows .edge-group {
   height: calc(var(--bar-h) - 12px);
 }
 
-.edge-bar.two-rows .edge-group:last-child {
+.edge-bar.rows .edge-group:last-child {
   margin-left: auto;
 }
 
@@ -69,6 +71,16 @@
   font-size: inherit;
   white-space: nowrap;
   border-radius: calc(var(--bar-h) * 0.16);
+}
+
+/* ボタンの横幅だけを詰めて、段を増やさずに収める（高さはそのまま。文字は 22px より小さくしない） */
+.edge-bar.compact {
+  --btn-pad: clamp(6px, 1.2vw, 14px);
+  font-size: 22px;
+}
+
+.edge-bar.compact .btn {
+  min-width: 60px;
 }
 
 /* ◀▶ は長押しでページを送るので、長押ししても画面がスクロールしたり拡大したりしないようにする */
@@ -96,10 +108,32 @@
   z-index: 10;
   transform: translateX(-50%);
   pointer-events: none;
+  /* left: 50% のままだと幅が画面の半分に縮んで折り返すので、中身の幅に合わせる */
+  width: max-content;
+  max-width: calc(100vw - 24px);
+}
+
+.floating-status .badge {
+  display: block;
+  padding: 8px 20px;
+  border-radius: 16px;
+  box-shadow: 0 0 0 4px #000;
+}
+
+.floating-status.waiting {
+  opacity: 0;
+  animation: appear 0.2s ease-out 0.7s forwards;
+}
+
+@keyframes appear {
+  to {
+    opacity: 1;
+  }
 }
 
 /* ---------- 上の操作バー ---------- */
 .toolbar {
+  overflow-y: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -111,6 +145,7 @@
 
 .group {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -169,12 +204,16 @@
 }
 
 .select {
-  min-height: 56px;
+  /* Mac の Safari は、ブラウザの部品のままだと高さの指定を無視する（42px になる）ので、見た目を自分で付ける */
+  appearance: none;
+  height: 56px;
   max-width: 16em;
-  padding: 8px 12px;
+  padding: 8px 44px 8px 12px;
   font: inherit;
   color: var(--text);
-  background: var(--surface-2);
+  background: var(--surface-2)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 12'%3E%3Cpath d='M2 2l8 8 8-8' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E")
+    no-repeat right 12px center / 20px 12px;
   border: 3px solid var(--muted);
   border-radius: 12px;
 }
@@ -189,7 +228,7 @@
 /* 速さ・寄る・戻るのつまみ。上の操作バーが iPad の横向きで 2 段に収まる長さにする */
 .rate input {
   width: 120px;
-  height: 44px;
+  height: 56px;
   accent-color: var(--accent);
 }
 
@@ -559,13 +598,14 @@
 .reader-status {
   grid-column: 1 / -1;
   display: flex;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   min-height: 1.5em;
 }
 
 .badge {
-  padding: 2px 12px;
-  font-size: 0.9rem;
+  padding: 0 12px;
+  font-size: 1rem;
   font-weight: 700;
   color: var(--accent-text);
   background: var(--accent);

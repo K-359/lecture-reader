@@ -1,4 +1,4 @@
-import { apiFetch } from './apiFetch'
+import { apiFetch, withTimeout } from './apiFetch'
 
 /**
  * 声で質問するときの録音と聞き取り。
@@ -30,20 +30,23 @@ export async function startRecording(): Promise<Recording> {
     if (e.data.size > 0) chunks.push(e.data)
   }
   const release = () => stream.getTracks().forEach((t) => t.stop())
+  // 録音の途中でマイクが切れると、録音は自分で終わる。そのあと stop() しても「終わった」は届かないので、はじめから待っておく
+  const ended = new Promise<void>((resolve) => {
+    recorder.onstop = () => {
+      release()
+      resolve()
+    }
+  })
   recorder.start()
   return {
-    stop: () =>
-      new Promise<Blob>((resolve) => {
-        recorder.onstop = () => {
-          release()
-          resolve(new Blob(chunks, { type: recorder.mimeType }))
-        }
-        recorder.stop()
-      }),
-    cancel: () => {
-      recorder.onstop = release
+    stop: async () => {
       if (recorder.state !== 'inactive') recorder.stop()
-      else release()
+      await ended
+      return new Blob(chunks, { type: recorder.mimeType })
+    },
+    cancel: () => {
+      if (recorder.state !== 'inactive') recorder.stop()
+      release()
     },
   }
 }
@@ -99,7 +102,7 @@ export async function transcribe(wavData: ArrayBuffer, signal?: AbortSignal): Pr
     method: 'POST',
     headers: { 'Content-Type': 'audio/wav' },
     body: wavData,
-    signal,
+    signal: withTimeout(signal),
   })
   const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string }
   if (!res.ok || typeof data.text !== 'string') throw new Error(data.error ?? '声を聞き取れませんでした。')

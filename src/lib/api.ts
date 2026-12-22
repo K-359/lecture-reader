@@ -1,9 +1,6 @@
-import { apiFetch } from './apiFetch'
+import { apiFetch, withTimeout } from './apiFetch'
 import type { CapturedImages } from './capture'
 import type { Box } from './textLayer'
-
-/** 図の範囲・表の行の返事をこれ以上は待たず、失敗とみなす（つながったまま返事が来ないとき、次の機会に聞き直せるように） */
-const REPLY_TIMEOUT_MS = 60_000
 
 export type ReadUnit = 'line' | 'block'
 
@@ -18,7 +15,7 @@ export async function readAt(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...images, x, y, unit }),
-    signal,
+    signal: withTimeout(signal),
   })
   const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string }
   if (!res.ok || typeof data.text !== 'string') {
@@ -67,7 +64,7 @@ export async function explainAt(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...images, target }),
-    signal,
+    signal: withTimeout(signal),
   })
   if (!res.ok || !res.body) {
     const data = (await res.json().catch(() => ({}))) as { error?: string }
@@ -111,7 +108,7 @@ export async function findFigures(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(image),
-    signal: signal ?? AbortSignal.timeout(REPLY_TIMEOUT_MS),
+    signal: withTimeout(signal),
   })
   const data = (await res.json().catch(() => ({}))) as {
     figures?: { box: Box; kind?: string }[]
@@ -136,7 +133,7 @@ export async function findReadings(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...image, lines }),
-    signal,
+    signal: withTimeout(signal),
   })
   const data = (await res.json().catch(() => ({}))) as { speech?: LineReading[]; error?: string }
   if (!res.ok || !Array.isArray(data.speech)) throw new Error(data.error ?? '読み方を作れませんでした。')
@@ -169,7 +166,7 @@ export async function askAbout(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
-    signal,
+    signal: withTimeout(signal),
   })
   if (!res.ok || !res.body) {
     const data = (await res.json().catch(() => ({}))) as { error?: string }
@@ -209,7 +206,7 @@ export async function findTableRows(images: CapturedImages, signal?: AbortSignal
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(images),
-    signal: signal ?? AbortSignal.timeout(REPLY_TIMEOUT_MS),
+    signal: withTimeout(signal),
   })
   const data = (await res.json().catch(() => ({}))) as { rows?: TableRow[]; error?: string }
   if (!res.ok || !Array.isArray(data.rows)) throw new Error(data.error ?? '表を読めませんでした。')

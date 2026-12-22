@@ -5,8 +5,7 @@
  * - aivis: API サーバー経由の AivisSpeech。VOICEVOX と同じ形の API で、抑揚がより自然。合成の待ちは VOICEVOX と同じくらい
  * - azure: API サーバー経由の Azure AI Speech。日本語が自然で、合成も速い（1文 0.3 秒ほど）
  */
-import { apiFetch } from './apiFetch'
-
+import { apiFetch, messageOf } from './apiFetch'
 
 export type VoiceEngine = 'browser' | 'voicevox' | 'aivis' | 'azure'
 
@@ -337,9 +336,14 @@ function synthesizeCached(text: string, opts: SpeakOptions, signal: AbortSignal)
   const key = `${JSON.stringify(voice)}|${rate}|${text}`
   const hit = audioCache.get(key)
   if (hit) return hit
+  // 取り消した依頼は、すぐ忘れる（残しておくと、同じ所をもう一度押したときに、取り消した依頼の失敗を受け取ってしまう）
+  const forget = () => {
+    if (audioCache.get(key) === p) audioCache.delete(key)
+  }
+  signal.addEventListener('abort', forget, { once: true })
   const timeout = new AbortController()
   const timer = window.setTimeout(() => timeout.abort(), TTS_TIMEOUT_MS)
-  const p = apiFetch('/api/tts', {
+  const p: Promise<AudioBuffer> = apiFetch('/api/tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...voice, text, speed: rate }),
@@ -355,11 +359,14 @@ function synthesizeCached(text: string, opts: SpeakOptions, signal: AbortSignal)
       return buffer
     })
     .catch((e: unknown) => {
-      audioCache.delete(key)
+      forget()
       if (timeout.signal.aborted && !signal.aborted) throw new Error('音声が届くのが遅すぎます。')
       throw e
     })
-    .finally(() => clearTimeout(timer))
+    .finally(() => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', forget)
+    })
   audioCache.set(key, p)
   if (audioCache.size > MAX_CACHE) audioCache.delete(audioCache.keys().next().value!)
   return p
@@ -481,7 +488,7 @@ async function speakBuffered(feed: PartFeed, opts: SpeakOptions, mySession: numb
     } catch (e) {
       if (mySession !== session) return
       // VOICEVOX・AivisSpeech・Azure が使えないときは、残りを（そろうのを待って）ブラウザの声で読む
-      opts.onFallback?.(e instanceof Error ? e.message : '音声を作れません。')
+      opts.onFallback?.(messageOf(e, '音声を作れませんでした。'))
       while (!feed.closed) {
         await feed.next()
         if (mySession !== session) return

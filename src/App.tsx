@@ -12,7 +12,7 @@ import {
 } from './lib/api'
 import { pageReadings, pageReadingsIfReady } from './lib/pageReadings'
 import { startRecording, toWav16k, transcribe, type Recording } from './lib/voiceInput'
-import { LOGIN_REQUIRED_EVENT } from './lib/apiFetch'
+import { LOGIN_REQUIRED_EVENT, messageOf } from './lib/apiFetch'
 import { captureAround, capturePage, captureRegion } from './lib/capture'
 import {
   fileIdOf,
@@ -23,6 +23,7 @@ import {
   rememberPage,
   savedExplanations,
   type RecentFile,
+  type SavedExplanation,
 } from './lib/library'
 import { getPage, isCancelled, openPdf, pageAspect, paintPage, type PDFDocumentProxy, type PDFPageProxy } from './lib/pdf'
 import {
@@ -45,7 +46,7 @@ import { useHoldRepeat } from './lib/useHoldRepeat'
 import { needsAiReading, toSpeakable } from './lib/speechText'
 import { anchorOf, locate, readingItems, trimToOutsideFigures, withOverview, withRows, type ReadingItem } from './lib/readingOrder'
 import { TABLE_WAIT_MS, tableRows, tableRowsIfReady } from './lib/tableRows'
-import { pageFigures, pageFiguresForStep, pageFiguresIfReady } from './lib/pageFigures'
+import { pageFigures, pageFiguresForStep, pageFiguresIfKnown, pageFiguresIfReady } from './lib/pageFigures'
 import { findTextAt, pageHasText, prefetchText, type Box, type TextHit } from './lib/textLayer'
 import './App.css'
 
@@ -53,7 +54,6 @@ type Status =
   | { kind: 'idle' }
   | { kind: 'reading' }
   | { kind: 'speaking' }
-  | { kind: 'error'; message: string }
 
 type Source = 'pdf' | 'ai' | 'figure' | 'overview' | 'answer' | 'table'
 
@@ -64,6 +64,15 @@ type Figure = {
   summary: string
   steps: ExplainStep[]
   showing: 'summary' | 'detail'
+}
+
+/** 説明している途中の図。ひとことは届いたが、くわしい説明はまだ届いていない */
+type Explaining = {
+  pageNumber: number
+  box: Box | null
+  controller: AbortController
+  /** くわしい説明が届くのを待って読む */
+  waitForDetail: () => void
 }
 
 /** 読み上げる文の一部と、読んでいる間に光らせる範囲 */
@@ -104,10 +113,16 @@ function hitSegments(hit: TextHit, prefix = '', readings: Readings = NO_READINGS
 
 /** これより動かしたらクリックではなく範囲選択とみなす（CSS ピクセル） */
 const DRAG_THRESHOLD = 10
+/** 指は押すだけでもすべるので、囲み始めたとみなすまでを長くする（iPad で約 5mm） */
+const TOUCH_DRAG_THRESHOLD = 26
+const dragThreshold = (pointerType: string) => (pointerType === 'mouse' ? DRAG_THRESHOLD : TOUCH_DRAG_THRESHOLD)
 
 function inside(b: Box, x: number, y: number) {
   return x >= b.left && x <= b.right && y >= b.top && y <= b.bottom
 }
+
+/** 読むもののないページで覚えておく場所 */
+const NOWHERE: Box = { left: 0, top: 0, right: 0, bottom: 0 }
 
 /** 先読みで頼んである図の説明。ひとことは、くわしい説明より先に届く */
 type PendingExplanation = { summary: Promise<ExplainSummary>; full: Promise<Explanation> }
@@ -117,16 +132,15 @@ function figureKey(docId: string | null, page: number, b: Box): string {
   return `${docId}:${page}:${[b.left, b.top, b.right, b.bottom].map((v) => v.toFixed(4)).join(',')}`
 }
 
-/** 2点を対角とする範囲（ページに対する 0〜1 の割合） */
-function boxFrom(rect: DOMRect, x0: number, y0: number, x1: number, y1: number): Box {
-  const nx = (v: number) => Math.min(1, Math.max(0, (v - rect.left) / rect.width))
-  const ny = (v: number) => Math.min(1, Math.max(0, (v - rect.top) / rect.height))
-  return {
-    left: Math.min(nx(x0), nx(x1)),
-    right: Math.max(nx(x0), nx(x1)),
-    top: Math.min(ny(y0), ny(y1)),
-    bottom: Math.max(ny(y0), ny(y1)),
-  }
+/** 画面の座標が、ページの中のどこか（0〜1。ページの外なら縁） */
+function pointIn(rect: DOMRect, x: number, y: number): { x: number; y: number } {
+  const unit = (v: number) => Math.min(1, Math.max(0, v))
+  return { x: unit((x - rect.left) / rect.width), y: unit((y - rect.top) / rect.height) }
+}
+
+/** 2点（ページに対する 0〜1 の割合）を対角とする範囲 */
+function boxFrom(a: { x: number; y: number }, b: { x: number; y: number }): Box {
+  return { left: Math.min(a.x, b.x), right: Math.max(a.x, b.x), top: Math.min(a.y, b.y), bottom: Math.max(a.y, b.y) }
 }
 
 /** 画面下に出す文字。日本語の文はつなげて読みやすくし、コードの行は PDF と同じく1行ずつ改行する */
@@ -146,11 +160,14 @@ function overlapRatio(a: Box, b: Box): number {
   return inter / (area(a) + area(b) - inter || 1)
 }
 
-/** 端末に覚えてある図の説明から、今回押した場所（または囲んだ範囲）のものを探す */
-function findSaved(saved: Explanation[], target: ExplainTarget): Explanation | undefined {
+/**
+ * 端末に覚えてある図の説明から、今回押した場所（または囲んだ範囲）のものを探す。
+ * 押したときは図全体の説明がほしいので、利用者が前に囲んだ範囲（図の一部かもしれない）の説明は使わない
+ */
+function findSaved(saved: SavedExplanation[], target: ExplainTarget): Explanation | undefined {
   const area = (b: Box) => (b.right - b.left) * (b.bottom - b.top)
   const hits = saved.filter((ex) =>
-    ex.bbox && (target.type === 'point' ? inside(ex.bbox, target.x, target.y) : overlapRatio(ex.bbox, target) >= 0.8),
+    ex.bbox && (target.type === 'point' ? !ex.picked && inside(ex.bbox, target.x, target.y) : overlapRatio(ex.bbox, target) >= 0.8),
   )
   // 図の中の小さい図を押したときは、小さい方を選ぶ
   return hits.sort((x, y) => area(x.bbox!) - area(y.bbox!))[0]
@@ -194,6 +211,17 @@ const CAMERA_SEC_DEFAULT = 0.9
  */
 const EDGE_BAR_MIN = 68
 const EDGE_BAR_MAX = 112
+/**
+ * 下の帯の並べ方。ボタンが横に収まらなければ、順に次の並べ方にする。まずボタンの幅を詰め（文字は 22px のまま）、
+ * それでも収まらない幅の画面（縦向きの iPad や、画面分割）では段を増やす
+ */
+const BAR_LAYOUTS = [
+  { rows: 1, compact: false },
+  { rows: 1, compact: true },
+  { rows: 2, compact: false },
+  { rows: 2, compact: true },
+  { rows: 3, compact: true },
+]
 /** 長押しでページを送っている間の描く細かさ（CSS の 1px あたりの画素数）。どのスライドか見分けられる程度で、速く描ける */
 const FLIP_RENDER_SCALE = 0.5
 
@@ -320,6 +348,8 @@ export default function App() {
   /** ページを通して読むとき、図は「ひとこと」のあと「くわしく」まで読んでから次へ進む */
   const [autoDetail, setAutoDetail] = useState(() => localStorage.getItem('autoDetail') === 'on')
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
+  /** 失敗のお知らせ。声でも伝える（report）。声が鳴っている間にも出るので、status とは別に持つ */
+  const [problem, setProblem] = useState('')
   const [text, setText] = useState('')
   /** saved: 端末に覚えてあった図の説明を使った */
   const [result, setResult] = useState<{ source: Source; ms: number; saved?: boolean } | null>(null)
@@ -353,11 +383,9 @@ export default function App() {
   const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight })
   /** 上の操作バーと下の読み取り欄を隠して、PDF を広く見せる */
   const [chromeHidden, setChromeHidden] = useState(false)
-  /**
-   * 下の帯の段の数。ボタンが横に収まらない幅の画面（縦向きの iPad など）では2段にする。
-   * 文字は 22px より小さくできないので、ボタンを縮めるかわりに段を増やす（縦向きなら上下に余りがある）
-   */
-  const [barRows, setBarRows] = useState<1 | 2>(1)
+  /** 下の帯の並べ方（BAR_LAYOUTS の何番目か） */
+  const [barLayout, setBarLayout] = useState(0)
+  const { rows: barRows, compact: barCompact } = BAR_LAYOUTS[barLayout]
   const edgeBarRef = useRef<HTMLDivElement>(null)
   /** 読んでいる場所へ少し拡大して寄る。動きが苦手な設定（視差効果を減らす）の人は、既定で切る */
   const [autoZoom, setAutoZoom] = useState(() => {
@@ -396,10 +424,17 @@ export default function App() {
   const zoomInSecRef = useRef(CAMERA_SEC_DEFAULT)
   /** ピンチを終えて拡大率を変えたあと、つまんだ場所が指の下に来るようにスクロールする */
   const pendingScrollRef = useRef<{ left: number; top: number } | null>(null)
+  /**
+   * 拡大しているとき、画面の真ん中に見えている、ページの中の位置（0〜1）。メニューの出し入れや画面の回転で
+   * 表示領域の大きさが変わっても、同じ所を見せ続けるために覚える。size は測ったときの表示領域の大きさ
+   */
+  const centerRef = useRef<{ x: number; y: number; size: string } | null>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const abortRef = useRef<AbortController | null>(null)
-  const dragRef = useRef<{ id: number; x0: number; y0: number; active: boolean } | null>(null)
+  const readerTextRef = useRef<HTMLParagraphElement>(null)
+  /** x0, y0 は触れた画面の座標、start はその場所のページの中での位置（囲んでいる間に画面が寄ったり戻ったりしても、ずれないように） */
+  const dragRef = useRef<{ id: number; x0: number; y0: number; start: { x: number; y: number }; active: boolean } | null>(null)
   /** ドラッグを終えた直後の click は、クリックとして扱わない */
   const suppressClickRef = useRef(false)
   /** ↓↑キーで順に読むときの、今読んでいる場所（ページと、そのページの「読むもの」の何番目か） */
@@ -414,11 +449,22 @@ export default function App() {
   const navGenRef = useRef(0)
   /** 読み上げを始めるたび・止めるたびに増やす。古い読み上げの「読み終わった」を見分ける */
   const speakGenRef = useRef(0)
+  /** 声が鳴っている（または声を作っている）間は true */
+  const voiceOnRef = useRef(false)
+  /** 声が鳴っている間に起きた失敗。今の声が終わったら、声で伝える */
+  const problemLaterRef = useRef('')
+  const explainingRef = useRef<Explaining | null>(null)
+  /** 最後に読み上げた、ページの中の文や図の説明（質問に「直前まで聞いていた文」として添える） */
+  const heardTextRef = useRef('')
   /** 先読みで頼んである図の説明（キーは figureKey）。図に着いたとき、届いていればすぐ読み、途中なら届くのを待つ */
   const pendingExplanationsRef = useRef(new Map<string, PendingExplanation>())
+  /** 先読みに失敗した図。▼ のたびに頼み直さず、その図に着いたときにだけ頼み直す */
+  const failedExplanationsRef = useRef(new Set<string>())
   /** 声で質問：recording は録音中、thinking は聞き取り・答えを作っている間 */
   const [asking, setAsking] = useState<'idle' | 'recording' | 'thinking'>('idle')
   const recordingRef = useRef<{ rec: Recording; timer: number } | null>(null)
+  /** 録音を頼むたび・やめるたびに増やす。マイクの準備ができたとき、もう要らなくなっていないかを見分ける */
+  const micGenRef = useRef(0)
   /** 同じページで続けて聞いたときに渡す、これまでの質問と答え。ページが変わったら忘れる */
   const askHistoryRef = useRef<{ pageNumber: number; turns: AskTurn[] }>({ pageNumber: 0, turns: [] })
   const autoReadRef = useRef(autoRead)
@@ -520,20 +566,45 @@ export default function App() {
     navRef.current = Promise.resolve()
   }, [])
 
-  const stop = useCallback(() => {
-    dropSteps()
+  /** 録音（準備中のものも）をやめて、何も送らない */
+  const cancelRecording = useCallback(() => {
+    micGenRef.current++
+    const r = recordingRef.current
+    recordingRef.current = null
+    if (!r) return
+    clearTimeout(r.timer)
+    r.rec.cancel()
+    setAsking((a) => (a === 'recording' ? 'idle' : a))
+    // 「質問をどうぞ」の案内を残さない
+    setText('')
+  }, [])
+
+  /** 読み上げと AI の返事待ちを止める（▼▲ の順番と、画面に出している状態には触らない） */
+  const silence = useCallback(() => {
     speakGenRef.current++
+    voiceOnRef.current = false
+    problemLaterRef.current = ''
     abortRef.current?.abort()
     stopSpeech()
     setFocus(null)
+    setProblem('')
+  }, [])
+
+  const stop = useCallback(() => {
+    dropSteps()
+    cancelRecording()
+    silence()
     setStatus({ kind: 'idle' })
-  }, [dropSteps])
+  }, [dropSteps, cancelRecording, silence])
+
+  /** 失敗を、画面と声で伝える（中身は下の report。声の設定が決まってから入れる） */
+  const reportRef = useRef<(message: string) => void>(() => undefined)
 
   const loadFile = useCallback(async (file: File) => {
     // 前の PDF の声や AI の返事が、新しい PDF の画面で続かないように止める（開けなかったときも、止めたままにする）
     stop()
     if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-      setStatus({ kind: 'error', message: 'PDFファイルを選んでください。' })
+      reportRef.current('PDFファイルを選んでください。')
       return
     }
     try {
@@ -544,6 +615,8 @@ export default function App() {
       stop()
       cursorRef.current = null
       askHistoryRef.current = { pageNumber: 0, turns: [] }
+      heardTextRef.current = ''
+      centerRef.current = null
       setDoc((prev) => {
         void prev?.loadingTask.destroy()
         return next
@@ -558,9 +631,13 @@ export default function App() {
       setSelection(null)
       setResult(null)
       setText(lastPage > 1 ? `前回の続きの ${lastPage} ページ目から開きました。` : '')
-    } catch {
+    } catch (e) {
       stop()
-      setStatus({ kind: 'error', message: 'PDFを開けませんでした。' })
+      reportRef.current(
+        e instanceof Error && e.name === 'PasswordException'
+          ? 'パスワードが付いた PDF なので開けません。パスワードを外したファイルを選んでください。'
+          : 'PDFを開けませんでした。',
+      )
     }
   }, [stop])
 
@@ -582,9 +659,10 @@ export default function App() {
   }, [])
 
   const openRecent = async (f: RecentFile) => {
+    unlockSpeech()
     const file = await loadSavedFile(f.id)
     if (file) await loadFile(file)
-    else setStatus({ kind: 'error', message: '保存した PDF を開けませんでした。もう一度ファイルを選んでください。' })
+    else reportRef.current('保存した PDF を開けませんでした。もう一度ファイルを選んでください。')
   }
 
   /**
@@ -617,10 +695,10 @@ export default function App() {
   // ページを描く。100% のときはページ全体が表示領域にちょうど収まる大きさ。画素数は画面の解像度に合わせる
   const aspect = page ? pageAspect(page) : 1.414
   // 全画面のときの余りで帯の高さを決める。メニューを開いたときも同じ高さにして、ボタンの位置と大きさを変えない。
-  // 2段のときは、余りを2段で分ける（1段ぶんの高さを返す）
+  // 段を増やしたときは、余りを段の数で分ける（1段ぶんの高さを返す）
   const spare = windowSize.height - windowSize.width * aspect
   const edgeBarHeight = page
-    ? Math.round(Math.min(EDGE_BAR_MAX, Math.max(EDGE_BAR_MIN, barRows === 2 ? spare / 2 : spare)))
+    ? Math.round(Math.min(EDGE_BAR_MAX, Math.max(EDGE_BAR_MIN, spare / barRows)))
     : EDGE_BAR_MIN
   const fitWidth = Math.min(viewerSize.width, viewerSize.height / aspect)
   const cssWidth = Math.max(200, Math.floor(fitWidth * zoom))
@@ -628,31 +706,34 @@ export default function App() {
   const pageFits = cssWidth <= viewerSize.width + 1 && cssHeight <= viewerSize.height + 1
   const viewerWidth = viewerSize.width
 
-  // 下の帯が1段に収まるかを、描いたあとに測る。1段で収まらなければ2段にする。
-  // 2段のときは帯が低くなってボタンも小さくなるので、2段のまま測ると「1段に収まる」と見えてしまい、
-  // 1段と2段を行き来し続ける（画面が固まって落ちる）。そこで、1段のときに測った幅を覚えておき、それと比べて戻す。
-  // 画面の大きさやページなど、ボタンの大きさが変わりうるときは、もう一度1段から測り直す
-  const oneRowNeedRef = useRef<{ key: string; need: number } | null>(null)
+  // 下の帯のボタンが今の並べ方で収まるかを、描いたあとに測る。収まらなければ、次の並べ方にする。
+  // 並べ方が変わるとボタンの大きさも変わるので、「収まるようになったから前の並べ方に戻す」をすると、
+  // 2つの並べ方を行き来し続ける（画面が固まって落ちる）。そこで戻すのは、画面の大きさやページなど、
+  // ボタンの大きさが変わりうるときだけにし、そのときは最初の並べ方から測り直す
+  const barKeyRef = useRef('')
   useLayoutEffect(() => {
     const bar = edgeBarRef.current
     if (!bar) return
+    const key = `${windowSize.width}x${windowSize.height}|${aspect}|${pageNumber}|${doc?.numPages ?? 0}|${chromeHidden}`
+    const changed = barKeyRef.current !== key
+    barKeyRef.current = key
     const style = getComputedStyle(bar)
     const gap = parseFloat(style.columnGap) || 0
-    const groups = [...bar.children].map((g) => g.getBoundingClientRect().width)
-    const oneRow =
-      groups.reduce((sum, w) => sum + w, 0) +
-      gap * Math.max(0, groups.length - 1) +
-      parseFloat(style.paddingLeft) +
-      parseFloat(style.paddingRight)
-    const key = `${windowSize.width}x${windowSize.height}|${aspect}|${pageNumber}|${doc?.numPages ?? 0}|${chromeHidden}`
-    if (barRows === 1) {
-      oneRowNeedRef.current = { key, need: oneRow }
-      if (oneRow > bar.clientWidth + 1) setBarRows(2)
-      return
+    const width = bar.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+    // ボタンの組（▲▼／くわしく・止める・質問／ページ送り）を左から詰めたとき、何段になるか
+    let rows = 1
+    let used = 0
+    for (const group of bar.children) {
+      const w = group.getBoundingClientRect().width
+      if (used > 0 && used + gap + w > width) {
+        rows++
+        used = w
+      } else used += (used > 0 ? gap : 0) + w
     }
-    const known = oneRowNeedRef.current
-    if (!known || known.key !== key || known.need <= bar.clientWidth + 1) setBarRows(1)
-  }, [barRows, windowSize, doc, page, pageNumber, aspect, chromeHidden])
+    const fits = rows <= BAR_LAYOUTS[barLayout].rows || barLayout === BAR_LAYOUTS.length - 1
+    const next = changed && barLayout !== 0 ? 0 : fits ? barLayout : barLayout + 1
+    if (next !== barLayout) setBarLayout(next)
+  }, [barLayout, windowSize, doc, page, pageNumber, aspect, chromeHidden])
   /** カメラで寄るときは、拡大してもぼやけないよう、そのぶん細かく描いておく */
   const cameraOn = autoZoom && pageFits
   const dpr = window.devicePixelRatio || 1
@@ -690,10 +771,30 @@ export default function App() {
     const pixelWidth = Math.min(cssWidth * dpr * renderScale, Math.sqrt(MAX_CANVAS_PIXELS / aspect))
     const task = paintPage(page, canvas, pixelWidth)
     task.promise.catch((e: unknown) => {
-      if (!isCancelled(e)) setStatus({ kind: 'error', message: 'ページを表示できませんでした。' })
+      if (!isCancelled(e)) reportRef.current('ページを表示できませんでした。')
     })
     return () => task.cancel()
   }, [page, cssWidth, viewerWidth, renderScale, dpr, aspect, flipping])
+
+  /**
+   * 読み終わったとき。声の途中で失敗が起きていたら、続けて声で伝える。
+   * 止めたり、ほかの読み上げに切り替えたりしたあとに届いた「終わった」は無視する
+   */
+  const sayPartsRef = useRef<(segments: Segment[], startedAt?: number, then?: () => void) => void>(() => undefined)
+  const voiceEnded = useCallback((gen: number, then?: () => void) => {
+    if (gen !== speakGenRef.current) return
+    voiceOnRef.current = false
+    setFocus(null)
+    const message = problemLaterRef.current
+    if (message) {
+      problemLaterRef.current = ''
+      sayPartsRef.current([{ text: message, box: null }], undefined, then)
+      return
+    }
+    // 続けて次を読むときは、then() が先に「読み取り中」にするので、引きに戻らずに次の場所を待つ
+    then?.()
+    setStatus((s) => (s.kind === 'speaking' ? { kind: 'idle' } : s))
+  }, [])
 
   /**
    * いくつかの部分に分けて読み上げ、読んでいる部分の範囲を光らせる。
@@ -709,6 +810,7 @@ export default function App() {
     ) => {
       const { parts, joined, starts } = joinSegments(segments)
       const gen = ++speakGenRef.current
+      voiceOnRef.current = true
       setStatus({ kind: 'speaking' })
       setVoiceMs(null)
       setVoiceNotice('')
@@ -727,20 +829,17 @@ export default function App() {
           while (i + 1 < starts.length && starts[i + 1] <= offset) i++
           setFocus(parts[i]?.box ?? null)
         },
-        onEnd: () => {
-          // 止めたり、ほかの読み上げに切り替えたりしたあとに届いた「終わった」は無視する
-          if (gen !== speakGenRef.current) return
-          setFocus(null)
-          // 続けて次を読むときは、then() が先に「読み取り中」にするので、引きに戻らずに次の場所を待つ
-          then?.()
-          setStatus((s) => (s.kind === 'speaking' ? { kind: 'idle' } : s))
-        },
+        onEnd: () => voiceEnded(gen, then),
         onFallback: (message) => setVoiceNotice(`${message}（ブラウザの声で読みます）`),
         onNotice: setVoiceNotice,
       })
     },
-    [engine, rate, currentSpeaker, azureVoice],
+    [engine, rate, currentSpeaker, azureVoice, voiceEnded],
   )
+
+  useEffect(() => {
+    sayPartsRef.current = sayParts
+  }, [sayParts])
 
   const say = useCallback(
     (t: string, startedAt = performance.now()) => sayParts([{ text: t, box: null }], startedAt),
@@ -755,6 +854,7 @@ export default function App() {
     (startedAt: number, onVoice?: () => void) => {
       const gen = ++speakGenRef.current
       let box: Box | null = null
+      voiceOnRef.current = true
       setStatus({ kind: 'speaking' })
       setVoiceMs(null)
       setVoiceNotice('')
@@ -769,11 +869,7 @@ export default function App() {
           onVoice?.()
         },
         onProgress: () => setFocus(box),
-        onEnd: () => {
-          if (gen !== speakGenRef.current) return
-          setFocus(null)
-          setStatus((s) => (s.kind === 'speaking' ? { kind: 'idle' } : s))
-        },
+        onEnd: () => voiceEnded(gen),
         onFallback: (message) => setVoiceNotice(`${message}（ブラウザの声で読みます）`),
         onNotice: setVoiceNotice,
       })
@@ -786,8 +882,32 @@ export default function App() {
         },
       }
     },
-    [engine, rate, currentSpeaker, azureVoice],
+    [engine, rate, currentSpeaker, azureVoice, voiceEnded],
   )
+
+  /** 失敗を、画面と声で伝える。声が鳴っている間なら、それが終わってから言う */
+  const report = (message: string) => {
+    setProblem(message)
+    if (voiceOnRef.current) problemLaterRef.current = message
+    else say(message)
+  }
+  useEffect(() => {
+    reportRef.current = report
+  })
+
+  /** アプリからの案内（「最後のページの終わりです。」など）を、下の欄にも出して声で言う */
+  const announce = (message: string) => {
+    setText(message)
+    say(message)
+  }
+
+  /** 読み上げる文を下の欄に出す（長い文を送って見ていても、新しい文は頭から見せる） */
+  const showText = (t: string) => {
+    heardTextRef.current = t
+    setText(t)
+    // 「くわしく」や、声の終わりから続けて読むとき（ほかは begin で戻す）
+    readerTextRef.current?.scrollTo(0, 0)
+  }
 
   /** 次に読む部分の声を先に作っておく（ページを通して読むとき、まとまりの間を空けないため） */
   const prepareParts = useCallback(
@@ -810,20 +930,20 @@ export default function App() {
   /** 前の読み取りと読み上げを止めて、新しい読み取りを始める */
   const begin = () => {
     unlockSpeech()
-    speakGenRef.current++
-    abortRef.current?.abort()
-    stopSpeech()
+    cancelRecording()
+    silence()
     const controller = new AbortController()
     abortRef.current = controller
+    readerTextRef.current?.scrollTo(0, 0)
     setVoiceMs(null)
-    setFocus(null)
     setStatus({ kind: 'reading' })
     return { controller, startedAt: performance.now() }
   }
 
   const fail = (controller: AbortController, err: unknown) => {
     if (controller.signal.aborted) return
-    setStatus({ kind: 'error', message: err instanceof Error ? err.message : '読み取りに失敗しました。' })
+    setStatus({ kind: 'idle' })
+    report(messageOf(err, '読み取りに失敗しました。'))
   }
 
   /**
@@ -839,6 +959,8 @@ export default function App() {
       pageNum?: number
       /** 読み上げの前に言う言葉（「5ページ目です。」など） */
       prefix?: string
+      /** 利用者が囲んだ範囲 */
+      picked?: boolean
     } = {},
   ) => {
     const pageNum = opts.pageNum ?? pageNumber
@@ -846,8 +968,31 @@ export default function App() {
     let spoken = false
     let saved = false
     // くわしい説明は、ひとことを読み始めたあとに届くことがあるので、届くのを待てるようにしておく
-    let detailReady: (f: Figure | null) => void = () => undefined
-    const detail = new Promise<Figure | null>((resolve) => (detailReady = resolve))
+    type Detail = { figure: Figure | null; failed?: string }
+    let detailReady: (d: Detail) => void = () => undefined
+    const detail = new Promise<Detail>((resolve) => (detailReady = resolve))
+    let waiting = false
+    /** くわしい説明が届くのを待って読む。なければ none をする */
+    const waitForDetail = (none: () => void) => {
+      waiting = true
+      const gen = speakGenRef.current
+      // 届くまで、引きに戻らずに待つ
+      setStatus({ kind: 'reading' })
+      void detail.then(({ figure: f, failed }) => {
+        if (gen !== speakGenRef.current) return
+        if (f) showDetail(f)
+        else if (failed) {
+          setProblem(failed)
+          sayParts([{ text: failed, box: null }], undefined, readOn)
+        } else none()
+      })
+    }
+    /** ひとことは読めたのに、くわしい説明の途中で失敗したとき */
+    const detailFailed = (failed: string) => {
+      explainingRef.current = null
+      detailReady({ figure: null, failed })
+      if (!waiting) report(failed)
+    }
     /**
      * ひとことを読み終えたら。ページを通して読んでいて「図はくわしく読む」なら、くわしい説明を読んでから次へ進む
      * （くわしい説明はひとことと同じ1回の問い合わせで届くので、AI への問い合わせは増えない）
@@ -857,14 +1002,7 @@ export default function App() {
         readOn()
         return
       }
-      const gen = speakGenRef.current
-      // くわしい説明が届くまで、引きに戻らずに待つ
-      setStatus({ kind: 'reading' })
-      void detail.then((f) => {
-        if (gen !== speakGenRef.current) return
-        if (f) showDetail(f)
-        else readOn()
-      })
+      waitForDetail(readOn)
     }
     const showSummary = (ex: ExplainSummary) => {
       if (controller.signal.aborted || spoken) return
@@ -872,7 +1010,21 @@ export default function App() {
       setMarker(null)
       setSelection(null)
       setHighlights(ex.bbox ? [ex.bbox] : [])
-      setText(ex.summary)
+      showText(ex.summary)
+      explainingRef.current = {
+        pageNumber: pageNum,
+        box: ex.bbox,
+        controller,
+        // 読んでいるひとことは止め、AI への依頼は続ける
+        waitForDetail: () => {
+          speakGenRef.current++
+          voiceOnRef.current = false
+          stopSpeech()
+          setFocus(null)
+          // くわしい説明がなかったら、ひとことをもう一度読む
+          waitForDetail(() => sayParts([{ text: ex.summary, box: null }], undefined, readOn))
+        },
+      }
       setResult({ source: 'figure', ms: performance.now() - startedAt, saved })
       const segments: Segment[] = [{ text: ex.summary, box: null }]
       if (opts.prefix) segments.unshift({ text: opts.prefix, box: null })
@@ -890,8 +1042,8 @@ export default function App() {
       ex = await pending.full.catch(() => undefined)
       if (controller.signal.aborted) return
       if (!ex && spoken) {
-        detailReady(null)
-        throw new Error('図の説明を作れませんでした。')
+        detailFailed('図のくわしい説明を作れませんでした。')
+        return
       }
     }
     // 先読みが失敗していて、まだ何も読んでいなければ、ここで頼み直す
@@ -900,12 +1052,12 @@ export default function App() {
       try {
         ex = await explainAt(images, target, controller.signal, showSummary)
       } catch (err) {
-        // ひとことは読めたのに、くわしい説明の途中で失敗したときは、くわしい説明なしで次へ進む
-        detailReady(null)
-        throw err
+        if (!spoken || controller.signal.aborted) throw err
+        detailFailed(messageOf(err, '図の説明を作れませんでした。'))
+        return
       }
       if (controller.signal.aborted) return
-      if (id && ex.steps.length > 0) void rememberExplanation(id, pageNum, ex)
+      if (id && ex.steps.length > 0) void rememberExplanation(id, pageNum, opts.picked ? { ...ex, picked: true } : ex)
     }
     showSummary(ex)
     const f: Figure | null =
@@ -913,7 +1065,8 @@ export default function App() {
         ? { pageNumber: pageNum, box: ex.bbox, summary: ex.summary, steps: ex.steps, showing: 'summary' }
         : null
     setFigure(f)
-    detailReady(f)
+    explainingRef.current = null
+    detailReady({ figure: f })
   }
 
   /** AI（VLM）で (x, y) の文字を書き起こして読む。スキャンした PDF や、文字化けしているとき */
@@ -929,7 +1082,7 @@ export default function App() {
     const read = await readAt(await captureAround(p, x, y), x, y, 'block', controller.signal)
     if (controller.signal.aborted) return
     setFigure(null)
-    setText(read)
+    showText(read)
     setResult({ source: 'ai', ms: performance.now() - startedAt })
     sayParts([{ text: (opts.prefix ?? '') + read, box: null }], startedAt, readOn)
   }
@@ -939,7 +1092,7 @@ export default function App() {
     setFigure(null)
     setMarker(null)
     setSelection(null)
-    setText(displayText(hit.lines))
+    showText(displayText(hit.lines))
     setHighlights(hit.boxes)
     setResult({ source: 'pdf', ms: performance.now() - startedAt })
     sayParts(hitSegments(hit, prefix, readings), startedAt, readOn)
@@ -951,7 +1104,7 @@ export default function App() {
     setMarker(null)
     setSelection(null)
     setHighlights(f.box ? [f.box] : [])
-    setText(f.steps.map((st) => st.text).join(''))
+    showText(f.steps.map((st) => st.text).join(''))
     sayParts(f.steps, startedAt, readOn)
   }
 
@@ -959,7 +1112,7 @@ export default function App() {
     if (!figure) return
     unlockSpeech()
     dropSteps()
-    abortRef.current?.abort()
+    silence()
     showDetail(figure)
   }
 
@@ -969,13 +1122,27 @@ export default function App() {
       suppressClickRef.current = false
       return
     }
-    const rect = e.currentTarget.getBoundingClientRect()
-    const x = (e.clientX - rect.left) / rect.width
-    const y = (e.clientY - rect.top) / rect.height
+    const at = pointIn(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY)
+    await readPoint(at.x, at.y)
+  }
+
+  /** ページの中の押した場所 (x, y)（0〜1）を読む */
+  const readPoint = async (x: number, y: number) => {
+    if (!page) return
     // 押した所を読むときは、触れた直後でも、その所へ寄る
     handAtRef.current = -Infinity
 
     dropSteps()
+    // くわしい説明がまだ届いていない図をもう一度押したら、頼み直さずに、届くのを待って読む
+    const explaining = explainingRef.current
+    if (explaining?.pageNumber === pageNumber && explaining.box && inside(explaining.box, x, y)) {
+      unlockSpeech()
+      const label = await findTextAt(page, x, y, 'block').catch(() => null)
+      if (!label && explainingRef.current === explaining && !explaining.controller.signal.aborted) {
+        explaining.waitForDetail()
+        return
+      }
+    }
     const { controller, startedAt } = begin()
     setMarker({ x, y })
     setHighlights([])
@@ -993,7 +1160,7 @@ export default function App() {
           return
         }
         // 図の外を押したときは、図の中の行（表の中の数字など）は読まない（図の範囲が分かっているページだけ）
-        const figures = (await pageFiguresIfReady(page, docId, pageNumber, 0))?.figures ?? []
+        const figures = (await pageFiguresIfKnown(page, docId, pageNumber))?.figures ?? []
         const target = figures.some((f) => inside(f, x, y)) ? hit : trimToOutsideFigures(hit, figures)
         // 式や記号を含む行があれば、AI が直した読み方を待つ（そのページで初めてなら、ここで聞く。次からはすぐ）
         const wait = target.lines.some(needsAiReading) ? READINGS_WAIT_MS : 0
@@ -1036,35 +1203,48 @@ export default function App() {
     suppressClickRef.current = false
     if (!page || e.button !== 0) return
     if (e.pointerType !== 'mouse' && !pageFits) return
-    dragRef.current = { id: e.pointerId, x0: e.clientX, y0: e.clientY, active: false }
+    const start = pointIn(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY)
+    dragRef.current = { id: e.pointerId, x0: e.clientX, y0: e.clientY, start, active: false }
   }
 
   const onPointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
     const d = dragRef.current
     if (!d || d.id !== e.pointerId) return
     if (!d.active) {
-      if (Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < DRAG_THRESHOLD) return
+      if (Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < dragThreshold(e.pointerType)) return
       d.active = true
       e.currentTarget.setPointerCapture(e.pointerId)
       setMarker(null)
       setHighlights([])
     }
-    setSelection(boxFrom(e.currentTarget.getBoundingClientRect(), d.x0, d.y0, e.clientX, e.clientY))
+    setSelection(boxFrom(d.start, pointIn(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY)))
   }
 
   const onPointerUp = async (e: PointerEvent<HTMLCanvasElement>) => {
     const d = dragRef.current
     dragRef.current = null
-    if (!page || !d?.active || d.id !== e.pointerId) return
+    if (!page || !d || d.id !== e.pointerId) return
+    const slipped = Math.hypot(e.clientX - d.x0, e.clientY - d.y0)
+    // 動かしていなければ、このあとに届く click で読む
+    if (!d.active && slipped < DRAG_THRESHOLD) return
     suppressClickRef.current = true
-    const box = boxFrom(e.currentTarget.getBoundingClientRect(), d.x0, d.y0, e.clientX, e.clientY)
+    const rect = e.currentTarget.getBoundingClientRect()
+    const box = boxFrom(d.start, pointIn(rect, e.clientX, e.clientY))
+    // 押した指が少しすべっただけのときと、囲んだ範囲が細すぎるとき（まっすぐなぞったなど）は、触れた所を読む
+    // （指がすべると click が届かないことがあるので、ここで読む）
+    const thin = Math.min((box.right - box.left) * rect.width, (box.bottom - box.top) * rect.height) < DRAG_THRESHOLD
+    if (!d.active || thin) {
+      setSelection(null)
+      await readPoint(d.start.x, d.start.y)
+      return
+    }
     setSelection(box)
     handAtRef.current = -Infinity
     dropSteps()
     const { controller, startedAt } = begin()
     setCursor(pageNumber, box)
     try {
-      await explain(page, { type: 'rect', ...box }, controller, startedAt)
+      await explain(page, { type: 'rect', ...box }, controller, startedAt, { picked: true })
     } catch (err) {
       fail(controller, err)
     }
@@ -1092,8 +1272,14 @@ export default function App() {
     if (asking === 'thinking' || !page) return
     stop()
     unlockSpeech()
+    const gen = ++micGenRef.current
     try {
       const rec = await startRecording()
+      // マイクの準備を待つ間に、別の所を押した・止めた・もう一度「質問」を押した
+      if (gen !== micGenRef.current) {
+        rec.cancel()
+        return
+      }
       recordingRef.current = { rec, timer: window.setTimeout(() => void sendQuestion(), ASK_MAX_MS) }
       setAsking('recording')
       setMarker(null)
@@ -1101,15 +1287,12 @@ export default function App() {
       setResult(null)
       setText('質問をどうぞ。話し終えたら「送る」を押してください。')
     } catch (err) {
-      setStatus({
-        kind: 'error',
-        message:
-          err instanceof DOMException && err.name === 'NotAllowedError'
-            ? 'マイクの使用が許可されていません。設定でマイクを許可してください。'
-            : err instanceof Error
-              ? err.message
-              : 'マイクを使えません。',
-      })
+      if (gen !== micGenRef.current) return
+      report(
+        err instanceof DOMException && err.name === 'NotAllowedError'
+          ? 'マイクの使用が許可されていません。設定でマイクを許可してください。'
+          : messageOf(err, 'マイクを使えません。'),
+      )
     }
   }
 
@@ -1122,11 +1305,13 @@ export default function App() {
     const n = pageNumber
     setAsking('thinking')
     const { controller, startedAt } = begin()
+    // 答えは書いている途中から届くので、届いた文から読み始める（全部そろうのを待たない）
+    const voice: { current: ReturnType<typeof sayStreaming> | null; soFar: string } = { current: null, soFar: '' }
     try {
       const question = await transcribe(await toWav16k(await recording.rec.stop()), controller.signal)
       if (controller.signal.aborted) return
       if (!question) {
-        say('聞き取れませんでした。もう一度「質問」を押して、聞いてください。')
+        announce('聞き取れませんでした。もう一度「質問」を押して、聞いてください。')
         return
       }
       setText(`質問：${question}`)
@@ -1136,20 +1321,20 @@ export default function App() {
       const item = cur && cur.pageNumber === n && cur.box.left >= 0 ? items[locate(items, cur.box)] : undefined
       const images = item ? await captureRegion(p, item.box) : await capturePage(p)
       const history = askHistoryRef.current.pageNumber === n ? askHistoryRef.current.turns : []
-      // 答えは書いている途中から届くので、届いた文から読み始める（全部そろうのを待たない）
-      const voice: { current: ReturnType<typeof sayStreaming> | null } = { current: null }
       const res = await askAbout(
         {
           ...images,
           question,
           pageText: items.flatMap((it) => (it.type === 'text' ? [it.lines.join('\n')] : [])).join('\n'),
-          focusText: item ? text : '',
+          focusText: item ? heardTextRef.current : '',
           history,
         },
         controller.signal,
         (soFar) => {
           if (controller.signal.aborted) return
-          setText(`質問：${question}\n\n${soFar}`)
+          // 欄には 1〜2 行しか見えないことがあるので、答えを先に出す
+          setText(`${soFar}\n\n質問：${question}`)
+          voice.soFar = soFar
           // 声が出始めたら、「考え中」の光を消す
           voice.current ??= sayStreaming(startedAt, () => setAsking((a) => (a === 'thinking' ? 'idle' : a)))
           voice.current.update(soFar)
@@ -1157,30 +1342,25 @@ export default function App() {
       )
       if (controller.signal.aborted) return
       askHistoryRef.current = { pageNumber: n, turns: [...history, { question, answer: res.answer }].slice(-4) }
-      setText(`質問：${question}\n\n${res.answer}`)
+      setText(`${res.answer}\n\n質問：${question}`)
       setSelection(null)
       setHighlights(res.box ? [res.box] : [])
       setResult({ source: 'answer', ms: performance.now() - startedAt })
       if (voice.current) voice.current.end(res.answer, res.box)
       else sayParts([{ text: res.answer, box: res.box }], startedAt)
     } catch (err) {
-      fail(controller, err)
+      if (voice.current && !controller.signal.aborted) {
+        // 途中まで届いた答えは最後まで読み、そのあとで失敗を伝える
+        voice.current.end(voice.soFar, null)
+        report(messageOf(err, '答えを最後まで作れませんでした。'))
+      } else fail(controller, err)
     } finally {
       setAsking('idle')
     }
   }
 
   // ページを移ったり PDF を閉じたりしたら、録音中でもやめる
-  useEffect(() => {
-    return () => {
-      const r = recordingRef.current
-      if (!r) return
-      clearTimeout(r.timer)
-      r.rec.cancel()
-      recordingRef.current = null
-      setAsking('idle')
-    }
-  }, [page])
+  useEffect(() => cancelRecording, [page, cancelRecording])
 
   // ---------- ↓↑キーで、次・前のまとまりを読む ----------
 
@@ -1193,7 +1373,7 @@ export default function App() {
       // 表を枠で囲み、読んでいる行を強く光らせる
       setSelection(null)
       setHighlights([item.table])
-      setText(item.text)
+      showText(item.text)
       setResult({ source: 'table', ms: performance.now() - startedAt })
       const segments: Segment[] = [{ text: item.text, box: item.box }]
       if (prefix) segments.unshift({ text: prefix, box: null })
@@ -1203,7 +1383,7 @@ export default function App() {
     if (item.type === 'overview') {
       setHighlights([])
       setSelection(null)
-      setText(item.text)
+      showText(item.text)
       setResult({ source: 'overview', ms: performance.now() - startedAt })
       const segments: Segment[] = [{ text: item.text, box: null }]
       if (prefix) segments.unshift({ text: prefix, box: null })
@@ -1252,7 +1432,7 @@ export default function App() {
       if (item.type !== 'figure' && item.type !== 'image') continue
       const target: ExplainTarget = { type: 'rect', ...item.box }
       const key = figureKey(id, n, target)
-      if (pending.has(key) || findSaved(saved, target)) continue
+      if (pending.has(key) || failedExplanationsRef.current.has(key) || findSaved(saved, target)) continue
       let summaryReady: (s: ExplainSummary) => void = () => undefined
       const summary = new Promise<ExplainSummary>((resolve) => (summaryReady = resolve))
       const full = captureRegion(p, item.box)
@@ -1262,8 +1442,11 @@ export default function App() {
           if (id && ex.steps.length > 0) void rememberExplanation(id, n, ex)
           return ex
         })
-      // 失敗したら忘れて、図に着いたときに頼み直す
-      full.catch(() => pending.delete(key))
+      // 失敗したら忘れて、図に着いたときに頼み直す（▼ のたびに先読みし直すと、失敗するたびに料金がかかる）
+      full.catch(() => {
+        pending.delete(key)
+        failedExplanationsRef.current.add(key)
+      })
       pending.set(key, { summary, full })
     }
   }
@@ -1302,6 +1485,7 @@ export default function App() {
   /** 順に読む場所を覚える。ページを通して読むときは、そのページの図の範囲を今のうちに聞いておく */
   const setCursor = (n: number, box: Box) => {
     cursorRef.current = { pageNumber: n, box }
+    heardTextRef.current = ''
     if (autoReadRef.current && doc) {
       void getPage(doc, n)
         .then((p) => {
@@ -1311,6 +1495,9 @@ export default function App() {
         .catch(() => undefined)
     }
   }
+
+  const sayNothingToRead = (dir: 1 | -1, prefix = '') =>
+    announce(`${prefix}このページは順に読めません。読みたい場所を押すか、もう一度${dir === 1 ? '「次」で次' : '「前」で前'}のページへ進んでください。`)
 
   /**
    * samePage: ページを通して読むときの「次」。ページの終わりで止まり、次のページへは進まない。
@@ -1325,8 +1512,10 @@ export default function App() {
     let got = await itemsOf(p, n, Boolean(cur), alive)
     if (!got) return
     let items = got.items
-    if (items.length === 0) {
-      say('このページは順に読めません。読みたい場所を押してください。')
+    // 読むものがないページ（白紙や写真だけ）。まずそう言い、もう一度押されたら次（前）のページへ進む
+    if (items.length === 0 && !cur) {
+      cursorRef.current = { pageNumber: n, box: NOWHERE }
+      sayNothingToRead(dir)
       return
     }
     // 表の上で ▼ を押したら、表の中へ入る。行がまだ分かっていなければ、分かるのを待つ（たいてい先読みで分かっている）
@@ -1350,12 +1539,12 @@ export default function App() {
     // ページの終わりまで来たら、次（前）のページへ進む
     while (index < 0 || index >= items.length) {
       if (samePage) {
-        say('このページはここまでです。')
+        announce('このページはここまでです。')
         return
       }
       n += dir
       if (n < 1 || n > doc.numPages) {
-        say(dir === 1 ? '最後のページの終わりです。' : '最初のページの始めです。')
+        announce(dir === 1 ? '最後のページの終わりです。' : '最初のページの始めです。')
         return
       }
       p = await getPage(doc, n)
@@ -1364,14 +1553,17 @@ export default function App() {
       items = got.items
       turned = true
       if (items.length === 0) {
-        cursorRef.current = null
+        cursorRef.current = { pageNumber: n, box: NOWHERE }
+        setSelection(null)
+        setHighlights([])
         setPageNumber(n)
-        say(`${n}ページ目です。このページは順に読めません。読みたい場所を押してください。`)
+        sayNothingToRead(dir, `${n}ページ目です。`)
         return
       }
       index = dir === 1 ? 0 : items.length - 1
     }
     cursorRef.current = { pageNumber: n, box: anchorOf(items[index]) }
+    heardTextRef.current = ''
     void prefetchExplanations(p, n).catch(() => undefined)
     void pageReadings(p, docId, n)
     if (turned) {
@@ -1403,7 +1595,10 @@ export default function App() {
   const step = (dir: 1 | -1, samePage = false) => {
     unlockSpeech()
     // ▲▼ を押して次を読むときは、自分で動かした直後でも、読む所へ合わせる（ページを通して読む途中の自動の一歩は除く）
-    if (!samePage) handAtRef.current = -Infinity
+    if (!samePage) {
+      handAtRef.current = -Infinity
+      cancelRecording()
+    }
     const gen = navGenRef.current
     const alive = () => gen === navGenRef.current
     navRef.current = navRef.current.then(() => stepNow(dir, samePage, alive)).catch(() => undefined)
@@ -1686,6 +1881,36 @@ export default function App() {
     }
   }, [])
 
+  /** 画面の真ん中に見えている位置を測って覚える */
+  const rememberCenter = useCallback(() => {
+    const el = pageRef.current
+    const viewer = viewerRef.current
+    if (!el || !viewer || pinchRef.current) return
+    const r = el.getBoundingClientRect()
+    const v = viewer.getBoundingClientRect()
+    if (r.width === 0 || r.height === 0) return
+    // メニューを出して一時的にはみ出さなくなった向きは、前に見ていた位置を残しておく（隠したら、そこへ戻る）
+    const old = centerRef.current
+    const keepX = old && viewer.scrollWidth <= viewer.clientWidth + 1
+    const keepY = old && viewer.scrollHeight <= viewer.clientHeight + 1
+    centerRef.current = {
+      x: keepX ? old.x : (v.left + v.width / 2 - r.left) / r.width,
+      y: keepY ? old.y : (v.top + v.height / 2 - r.top) / r.height,
+      size: `${v.width}x${v.height}`,
+    }
+  }, [])
+  useEffect(() => {
+    const viewer = viewerRef.current
+    if (!viewer) return
+    const onScroll = () => {
+      // 表示領域の大きさが変わった直後の、ブラウザが勝手に動かしたスクロールでは覚え直さない（下で元の所へ戻す）
+      const v = viewer.getBoundingClientRect()
+      if (!centerRef.current || centerRef.current.size === `${v.width}x${v.height}`) rememberCenter()
+    }
+    viewer.addEventListener('scroll', onScroll, { passive: true })
+    return () => viewer.removeEventListener('scroll', onScroll)
+  }, [rememberCenter])
+
   // 拡大率が変わったら、ピンチ中の仮の拡大を外し、指を離した時点で見えていた位置にページが来るようスクロールする
   useLayoutEffect(() => {
     const el = pageRef.current
@@ -1695,11 +1920,21 @@ export default function App() {
     el.style.transform = ''
     const s = pendingScrollRef.current
     pendingScrollRef.current = null
-    if (!s || !viewer) return
+    if (!viewer) return
     const r = el.getBoundingClientRect()
-    viewer.scrollLeft += r.left - s.left
-    viewer.scrollTop += r.top - s.top
-  }, [zoom, cssWidth, cssHeight])
+    const center = centerRef.current
+    if (s) {
+      viewer.scrollLeft += r.left - s.left
+      viewer.scrollTop += r.top - s.top
+    } else if (center) {
+      // 表示領域の大きさが変わった。見ていた所が真ん中に来るように戻す
+      const v = viewer.getBoundingClientRect()
+      autoScrollUntilRef.current = performance.now() + 200
+      viewer.scrollLeft += r.left + center.x * r.width - (v.left + v.width / 2)
+      viewer.scrollTop += r.top + center.y * r.height - (v.top + v.height / 2)
+    }
+    rememberCenter()
+  }, [zoom, cssWidth, cssHeight, viewerSize, rememberCenter])
 
   // 自分で拡大しているときは、読んでいる所が画面の縁の近くや外へ出たら、そこが真ん中に来るまでスクロールする。
   // 見えている間は動かさない（行ごとに少しずつ動くと酔いやすいため）。動きの速さは「寄る」の秒数に合わせる。
@@ -1808,6 +2043,8 @@ export default function App() {
       setSelection(null)
       setPageNumber(n)
       autoScrollUntilRef.current = performance.now() + 200
+      // 前のページで見ていた所には戻さない
+      centerRef.current = null
       viewerRef.current?.scrollTo({ top: 0 })
     },
     [numPages, stop],
@@ -1816,6 +2053,11 @@ export default function App() {
   // キーボード: スペースでメニューを出し入れ、←→ でページ移動、Esc で読み上げを止める
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // 止めるのは、つまみや声の一覧を使っている間でも効くようにする
+      if (e.key === 'Escape') {
+        stop()
+        return
+      }
       if (e.target instanceof HTMLSelectElement) return
       if (e.key === ' ' && !e.repeat) {
         e.preventDefault()
@@ -1832,13 +2074,19 @@ export default function App() {
         e.preventDefault()
         stepRef.current(e.key === 'ArrowDown' ? 1 : -1)
       }
-      else if (e.key === 'Escape') stop()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [goTo, pageNumber, stop])
 
-  const busy = status.kind === 'reading' || status.kind === 'speaking'
+  /** 止められるものがあるか（読み取り・読み上げ・録音） */
+  const busy = status.kind === 'reading' || status.kind === 'speaking' || asking === 'recording'
+
+  const openPicker = () => {
+    // 開けなかったときに声で伝えられるよう、押したときに音を出せるようにしておく
+    unlockSpeech()
+    fileInputRef.current?.click()
+  }
 
   // ◀▶ は長押しで速くページを送る（Mac のキーリピートと同じことを iPad でもできるように）
   const hold = useHoldRepeat(setFlipping)
@@ -1862,7 +2110,7 @@ export default function App() {
   return (
     <div
       className={`app ${chromeHidden ? 'chrome-hidden' : ''}`}
-      style={{ '--edge-bar-height': `${edgeBarHeight}px` } as CSSProperties}
+      style={{ '--edge-bar-height': `${edgeBarHeight}px`, '--bar-rows': barRows } as CSSProperties}
       onDragOver={(e) => {
         e.preventDefault()
         setDragging(true)
@@ -1895,7 +2143,7 @@ export default function App() {
 
       {!chromeHidden && (
         <header className="toolbar">
-          <button type="button" className="btn primary" onClick={() => fileInputRef.current?.click()}>
+          <button type="button" className="btn primary" onClick={openPicker}>
             PDFを開く
           </button>
 
@@ -2071,9 +2319,15 @@ export default function App() {
         </div>
       )}
 
-      {chromeHidden && status.kind === 'error' && (
+      {chromeHidden && problem && (
         <div className="floating-status" role="alert">
-          <span className="badge error">{status.message}</span>
+          <span className="badge error">{problem}</span>
+        </div>
+      )}
+      {/* 全画面で返事を待っている間。すぐ読み始めるときにちらつかないよう、少し待ってから出す（App.css） */}
+      {chromeHidden && !problem && status.kind === 'reading' && asking !== 'thinking' && (
+        <div className="floating-status waiting" role="status">
+          <span className="badge">読み取り中…</span>
         </div>
       )}
 
@@ -2173,8 +2427,8 @@ export default function App() {
           <div className="reader-status">
             {status.kind === 'reading' && <span className="badge">読み取り中…</span>}
             {status.kind === 'speaking' && <span className="badge speaking">読み上げ中</span>}
-            {status.kind === 'error' && <span className="badge error">{status.message}</span>}
-            {result && status.kind !== 'error' && status.kind !== 'reading' && (
+            {problem && <span className="badge error">{problem}</span>}
+            {result && !problem && status.kind !== 'reading' && (
               <span className="badge source">
                 {result.source === 'pdf'
                   ? 'PDFの文字'
@@ -2195,7 +2449,7 @@ export default function App() {
             {voiceNotice && <span className="badge error">{voiceNotice}</span>}
             {!speechSupported && <span className="badge error">このブラウザは読み上げに対応していません</span>}
           </div>
-          <p className="reader-text">{text || '読み取った文字がここに大きく表示されます。'}</p>
+          <p ref={readerTextRef} className="reader-text">{text || '読み取った文字がここに大きく表示されます。'}</p>
           {isLocalEngine(engine) && styles.length > 0 && (
             <p className="credit">
               音声：{ENGINE_NAMES[engine]}:{styles.find((st) => st.id === currentSpeaker)?.speaker ?? ''}
@@ -2208,7 +2462,7 @@ export default function App() {
           帯を上下 2 本にすると、4:3 の資料では PDF がかなり小さくなるため。
           ボタンの位置は読み上げ中かどうかでも、メニューを開いても変えない（見えにくい人が場所で覚えられるように）。
           メニューを開いたときは、読み取り欄がこの帯の上に出る */}
-      <div ref={edgeBarRef} className={`edge-bar ${barRows === 2 ? 'two-rows' : ''}`}>
+      <div ref={edgeBarRef} className={`edge-bar ${barRows > 1 ? 'rows' : ''} ${barCompact ? 'compact' : ''}`}>
         {doc ? (
           <>
             <div className="edge-group">

@@ -41,6 +41,18 @@ async function load(page: PDFPageProxy, docId: string | null, pageNumber: number
   return info
 }
 
+/** もう分かっている図の範囲（聞いてあるか、端末に覚えてある）。分かっていなければ、AI には聞かずに undefined */
+export async function pageFiguresIfKnown(
+  page: PDFPageProxy,
+  docId: string | null,
+  pageNumber: number,
+): Promise<PageInfo | undefined> {
+  if (memory.has(page)) return pageFiguresIfReady(page, docId, pageNumber, 0)
+  const saved = docId ? await savedFigures(docId, pageNumber) : null
+  if (saved) memory.set(page, Promise.resolve(saved))
+  return saved ?? undefined
+}
+
 /** 図の範囲を、待てる時間だけ待つ。端末に覚えてあればすぐ返り、AI に聞いている途中なら undefined */
 export async function pageFiguresIfReady(
   page: PDFPageProxy,

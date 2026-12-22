@@ -17,7 +17,9 @@ const MAX_EXPLANATIONS_PER_PAGE = 20
 
 export type RecentFile = { id: string; name: string; page: number; openedAt: number }
 type FileRecord = RecentFile & { data: Blob }
-type ExplanationRecord = { key: string; items: Explanation[] }
+/** picked: 利用者が囲んだ範囲の説明（図の全体とは限らない） */
+export type SavedExplanation = Explanation & { picked?: boolean }
+type ExplanationRecord = { key: string; items: SavedExplanation[] }
 
 let dbPromise: Promise<IDBDatabase> | null = null
 
@@ -29,10 +31,26 @@ function db(): Promise<IDBDatabase> {
       d.createObjectStore('files', { keyPath: 'id' })
       d.createObjectStore('explanations', { keyPath: 'key' })
     }
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
+    req.onsuccess = () => {
+      const d = req.result
+      // ブラウザがつながりを切ることがある（iPad で長く裏に回していたときなど）。次に使うときにつなぎ直す
+      d.onclose = forgetDb
+      d.onversionchange = () => {
+        d.close()
+        forgetDb()
+      }
+      resolve(d)
+    }
+    req.onerror = () => {
+      forgetDb()
+      reject(req.error)
+    }
   })
   return dbPromise
+}
+
+function forgetDb() {
+  dbPromise = null
 }
 
 function done<T>(req: IDBRequest<T>): Promise<T> {
@@ -43,7 +61,13 @@ function done<T>(req: IDBRequest<T>): Promise<T> {
 }
 
 async function store(name: 'files' | 'explanations', mode: IDBTransactionMode) {
-  return (await db()).transaction(name, mode).objectStore(name)
+  try {
+    return (await db()).transaction(name, mode).objectStore(name)
+  } catch {
+    // つながりが切れていた。つなぎ直して、もう一度だけ試す
+    forgetDb()
+    return (await db()).transaction(name, mode).objectStore(name)
+  }
 }
 
 /** PDF の中身から ID を作る */
@@ -114,7 +138,7 @@ export async function rememberPage(id: string, page: number): Promise<void> {
   }
 }
 
-export async function savedExplanations(id: string, page: number): Promise<Explanation[]> {
+export async function savedExplanations(id: string, page: number): Promise<SavedExplanation[]> {
   try {
     const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}`))) as ExplanationRecord | undefined
     return rec?.items ?? []
@@ -123,7 +147,7 @@ export async function savedExplanations(id: string, page: number): Promise<Expla
   }
 }
 
-export async function rememberExplanation(id: string, page: number, ex: Explanation): Promise<void> {
+export async function rememberExplanation(id: string, page: number, ex: SavedExplanation): Promise<void> {
   if (!ex.bbox) return
   try {
     const key = `${id}:${page}`
