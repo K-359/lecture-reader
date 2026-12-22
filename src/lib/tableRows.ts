@@ -10,6 +10,9 @@ import type { Box } from './textLayer'
  * 聞けなかったときは、行に入らずに表の次へ進み、次の機会に聞き直す。
  */
 
+/** 表の中へ入る ▼ で、行ができるのをこれ以上は待たない（たいてい先読みでできている。できなければ、表の次へ進む） */
+export const TABLE_WAIT_MS = 20_000
+
 const memory = new Map<string, Promise<TableRow[]>>()
 
 const keyOf = (b: Box) => [b.left, b.top, b.right, b.bottom].map((v) => v.toFixed(4)).join(',')

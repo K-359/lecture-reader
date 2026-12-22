@@ -12,7 +12,12 @@ import type { PDFPageProxy } from './pdf'
  * （同じ PDF を次に開いたときも聞き直さない）。聞けなかったときは図なしとして読み、次の機会に聞き直す。
  */
 
+/** ▼▲ を押したとき、AI の返事をこれ以上は待たない（ふつうは 1〜2 秒で届く。届かなければ、図の範囲なしで読む） */
+const STEP_WAIT_MS = 10_000
+
 const memory = new WeakMap<PDFPageProxy, Promise<PageInfo>>()
+/** 待っても返事が来なかったページ。▼ を押すたびに待たせないよう、答えが届くまでは待たずに読む */
+const tooSlow = new WeakSet<PDFPageProxy>()
 const NOTHING: PageInfo = { figures: [], kinds: [], summary: '' }
 
 export function pageFigures(page: PDFPageProxy, docId: string | null, pageNumber: number): Promise<PageInfo> {
@@ -47,4 +52,16 @@ export async function pageFiguresIfReady(
     pageFigures(page, docId, pageNumber),
     new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), waitMs)),
   ])
+}
+
+/** ▼▲ を押したとき用。図の範囲が分かるまで待つが、STEP_WAIT_MS たっても届かなければ undefined（図の範囲なしで読み進める） */
+export async function pageFiguresForStep(
+  page: PDFPageProxy,
+  docId: string | null,
+  pageNumber: number,
+): Promise<PageInfo | undefined> {
+  const info = await pageFiguresIfReady(page, docId, pageNumber, tooSlow.has(page) ? 0 : STEP_WAIT_MS)
+  if (!info) tooSlow.add(page)
+  else if (info !== NOTHING) tooSlow.delete(page)
+  return info
 }

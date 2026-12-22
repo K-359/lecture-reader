@@ -44,8 +44,8 @@ import { looksLikeCode } from './lib/codeSpeech'
 import { useHoldRepeat } from './lib/useHoldRepeat'
 import { needsAiReading, toSpeakable } from './lib/speechText'
 import { anchorOf, locate, readingItems, trimToOutsideFigures, withOverview, withRows, type ReadingItem } from './lib/readingOrder'
-import { tableRows, tableRowsIfReady } from './lib/tableRows'
-import { pageFigures, pageFiguresIfReady } from './lib/pageFigures'
+import { TABLE_WAIT_MS, tableRows, tableRowsIfReady } from './lib/tableRows'
+import { pageFigures, pageFiguresForStep, pageFiguresIfReady } from './lib/pageFigures'
 import { findTextAt, pageHasText, prefetchText, type Box, type TextHit } from './lib/textLayer'
 import './App.css'
 
@@ -410,6 +410,8 @@ export default function App() {
   const cursorRef = useRef<{ pageNumber: number; box: Box } | null>(null)
   /** ↓↑を続けて押したとき、前の押下の位置が決まってから次を決める */
   const navRef = useRef<Promise<void>>(Promise.resolve())
+  /** 止める・押して読む・別の PDF を開くたびに増やす。それより前に押した ▼▲ を見分ける */
+  const navGenRef = useRef(0)
   /** 読み上げを始めるたび・止めるたびに増やす。古い読み上げの「読み終わった」を見分ける */
   const speakGenRef = useRef(0)
   /** 先読みで頼んである図の説明（キーは figureKey）。図に着いたとき、届いていればすぐ読み、途中なら届くのを待つ */
@@ -509,7 +511,27 @@ export default function App() {
     return () => ro.disconnect()
   }, [])
 
+  /**
+   * まだ終わっていない ▼▲ を取りやめる。待っている順番も空にする
+   * （AI の返事が来ないまま待っている ▼ があっても、次の ▼ がその後ろに並んで動かなくなることがないように）
+   */
+  const dropSteps = useCallback(() => {
+    navGenRef.current++
+    navRef.current = Promise.resolve()
+  }, [])
+
+  const stop = useCallback(() => {
+    dropSteps()
+    speakGenRef.current++
+    abortRef.current?.abort()
+    stopSpeech()
+    setFocus(null)
+    setStatus({ kind: 'idle' })
+  }, [dropSteps])
+
   const loadFile = useCallback(async (file: File) => {
+    // 前の PDF の声や AI の返事が、新しい PDF の画面で続かないように止める（開けなかったときも、止めたままにする）
+    stop()
     if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
       setStatus({ kind: 'error', message: 'PDFファイルを選んでください。' })
       return
@@ -518,6 +540,10 @@ export default function App() {
       const [next, id] = await Promise.all([openPdf(file), file.arrayBuffer().then(fileIdOf)])
       // 前に開いたことがある PDF なら、最後に見ていたページから開く
       const lastPage = Math.min(next.numPages, Math.max(1, await rememberFile(id, file.name, file)))
+      // 開くのを待つ間に、前の PDF で始めたものも止める。読む場所と質問のやり取りは PDF ごとのものなので忘れる
+      stop()
+      cursorRef.current = null
+      askHistoryRef.current = { pageNumber: 0, turns: [] }
       setDoc((prev) => {
         void prev?.loadingTask.destroy()
         return next
@@ -532,11 +558,11 @@ export default function App() {
       setSelection(null)
       setResult(null)
       setText(lastPage > 1 ? `前回の続きの ${lastPage} ページ目から開きました。` : '')
-      setStatus({ kind: 'idle' })
     } catch {
+      stop()
       setStatus({ kind: 'error', message: 'PDFを開けませんでした。' })
     }
-  }, [])
+  }, [stop])
 
   // 最近開いた PDF の一覧（最初の画面に出す）
   useEffect(() => {
@@ -668,14 +694,6 @@ export default function App() {
     })
     return () => task.cancel()
   }, [page, cssWidth, viewerWidth, renderScale, dpr, aspect, flipping])
-
-  const stop = useCallback(() => {
-    speakGenRef.current++
-    abortRef.current?.abort()
-    stopSpeech()
-    setFocus(null)
-    setStatus({ kind: 'idle' })
-  }, [])
 
   /**
    * いくつかの部分に分けて読み上げ、読んでいる部分の範囲を光らせる。
@@ -940,6 +958,7 @@ export default function App() {
   const onDetailButton = () => {
     if (!figure) return
     unlockSpeech()
+    dropSteps()
     abortRef.current?.abort()
     showDetail(figure)
   }
@@ -956,6 +975,7 @@ export default function App() {
     // 押した所を読むときは、触れた直後でも、その所へ寄る
     handAtRef.current = -Infinity
 
+    dropSteps()
     const { controller, startedAt } = begin()
     setMarker({ x, y })
     setHighlights([])
@@ -1040,6 +1060,7 @@ export default function App() {
     const box = boxFrom(e.currentTarget.getBoundingClientRect(), d.x0, d.y0, e.clientX, e.clientY)
     setSelection(box)
     handAtRef.current = -Infinity
+    dropSteps()
     const { controller, startedAt } = begin()
     setCursor(pageNumber, box)
     try {
@@ -1256,12 +1277,13 @@ export default function App() {
     p: PDFPageProxy,
     n: number,
     wait: boolean,
+    alive: () => boolean,
   ): Promise<{ items: ReadingItem[]; tables: Box[] } | null> => {
     const gen = speakGenRef.current
     let info = await pageFiguresIfReady(p, docId, n)
     if (!info && wait) {
       setStatus({ kind: 'reading' })
-      info = await pageFigures(p, docId, n)
+      info = await pageFiguresForStep(p, docId, n)
       if (gen !== speakGenRef.current) return null
     }
     let items = await readingItems(p, info?.figures ?? [])
@@ -1273,6 +1295,7 @@ export default function App() {
     items = withRows(items, withRowsReady)
     // ページの要点は、タイトルの次に読む（タイトルを読んでいる間に AI から届く）
     if (overviewRef.current && info?.summary) items = withOverview(items, info.summary)
+    if (!alive()) return null
     return { items, tables }
   }
 
@@ -1289,14 +1312,17 @@ export default function App() {
     }
   }
 
-  /** samePage: ページを通して読むときの「次」。ページの終わりで止まり、次のページへは進まない */
-  const stepNow = async (dir: 1 | -1, samePage = false) => {
-    if (!doc) return
+  /**
+   * samePage: ページを通して読むときの「次」。ページの終わりで止まり、次のページへは進まない。
+   * alive: 押したあとに止めたり、別の所を押したりしていないか。取りやめになっていたら、何も変えずに終わる
+   */
+  const stepNow = async (dir: 1 | -1, samePage: boolean, alive: () => boolean) => {
+    if (!doc || !alive()) return
     const cur = cursorRef.current
     if (samePage && (!cur || cur.pageNumber !== pageNumberRef.current)) return
     let n = cur?.pageNumber ?? pageNumberRef.current
     let p = await getPage(doc, n)
-    let got = await itemsOf(p, n, Boolean(cur))
+    let got = await itemsOf(p, n, Boolean(cur), alive)
     if (!got) return
     let items = got.items
     if (items.length === 0) {
@@ -1310,9 +1336,9 @@ export default function App() {
       if (here?.type === 'figure' && got.tables.includes(here.box) && items[at + 1]?.type !== 'row') {
         const gen = speakGenRef.current
         setStatus({ kind: 'reading' })
-        await tableRows(p, docId, n, here.box)
-        if (gen !== speakGenRef.current) return
-        got = await itemsOf(p, n, true)
+        await tableRowsIfReady(p, docId, n, here.box, TABLE_WAIT_MS)
+        if (gen !== speakGenRef.current || !alive()) return
+        got = await itemsOf(p, n, true, alive)
         if (!got) return
         items = got.items
       }
@@ -1333,7 +1359,7 @@ export default function App() {
         return
       }
       p = await getPage(doc, n)
-      got = await itemsOf(p, n, false)
+      got = await itemsOf(p, n, false, alive)
       if (!got) return
       items = got.items
       turned = true
@@ -1378,7 +1404,9 @@ export default function App() {
     unlockSpeech()
     // ▲▼ を押して次を読むときは、自分で動かした直後でも、読む所へ合わせる（ページを通して読む途中の自動の一歩は除く）
     if (!samePage) handAtRef.current = -Infinity
-    navRef.current = navRef.current.then(() => stepNow(dir, samePage)).catch(() => undefined)
+    const gen = navGenRef.current
+    const alive = () => gen === navGenRef.current
+    navRef.current = navRef.current.then(() => stepNow(dir, samePage, alive)).catch(() => undefined)
   }
   const stepRef = useRef(step)
   useEffect(() => {
