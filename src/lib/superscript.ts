@@ -14,10 +14,10 @@ const TO_PLAIN = new Map([...PLAIN].map((c, i) => [RAISED[i], c]).reverse() as [
 export const SUPERSCRIPT_CHARS = RAISED.join('')
 const RAISED_RUN = new RegExp(`[${SUPERSCRIPT_CHARS}]+`, 'g')
 
-/** 上付きの数字・符号・n・i は残したまま、ほかの文字を NFKC でそろえる */
-export function normalizeKeepingSuperscripts(s: string): string {
+/** 上付きの文字と丸数字（①）は残したまま、ほかの文字を NFKC でそろえる（丸数字をふつうの数字にすると、項目の区切りが分からなくなる） */
+export function normalizeKeepingMarks(s: string): string {
   return s
-    .split(/([⁰¹²³⁴-⁹⁺⁻⁽⁾ⁿⁱ]+)/)
+    .split(/([⁰¹²³⁴-⁹⁺⁻⁽⁾ⁿⁱ①-⑳]+)/)
     .map((part, i) => (i % 2 ? part : part.normalize('NFKC')))
     .join('')
 }

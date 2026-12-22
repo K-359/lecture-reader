@@ -51,6 +51,9 @@ const WORDS: Record<string, string> = {
   false: 'フォールス',
 }
 
+/** 読み方を決めてある言葉（予約語・関数名など）か */
+export const isCodeWord = (word: string) => Object.hasOwn(WORDS, word)
+
 /** 記号の読み方。長いものから順に当てる */
 const OPERATORS: Record<string, string> = {
   '++': 'プラスプラス',
@@ -127,13 +130,14 @@ const TOKEN = new RegExp(
     String.raw`\/\/.*$`, // コメント
     String.raw`\/\*.*?(?:\*\/|$)`, // コメント（/* */）
     String.raw`["“”][^"“”]*["“”]?`, // 文字列（PDF だと “ ” になっていることがある）
-    String.raw`['‘’][^'‘’]?['‘’]`, // 文字 'A'
+    String.raw`['‘’](?:\\[0-7]{1,3}|\\.|[^'‘’])?['‘’]`, // 文字 'A'、'\0'
     String.raw`#\s*include\s*<[^>]*>`, // #include <stdio.h>
     String.raw`\+\+|--|==|!=|<=|>=|&&|\|\||[+\-*/%]=|->`,
     String.raw`[A-Za-z_]\w*`,
     String.raw`\d+(?:\.\d+)?`,
     `[${SUPERSCRIPT_CHARS}]+`, // 指数（「2¹⁰」の ¹⁰）
     String.raw`\s+`,
+    String.raw`[\u3005-\u3007\u3040-\u30ff\u3400-\u9fff]+`, // 「for (初期化; 条件式; 更新式)」のような説明の日本語
     String.raw`.`,
   ].join('|'),
   'gy',
@@ -147,7 +151,10 @@ export function codeLineToSpeech(line: string, prose: (s: string) => string = (s
     if (tok.startsWith('//')) words.push(`、コメント、${prose(tok.slice(2).replace(/`/g, '').trim())}、`)
     else if (tok.startsWith('/*')) words.push(`、コメント、${prose(tok.replace(/^\/\*|\*\/$/g, '').trim())}、`)
     else if (/^["“”]/.test(tok)) words.push(`文字列、${stringBody(tok.replace(/^["“”]|["“”]$/g, ''))}、`)
-    else if (/^['‘’]/.test(tok)) words.push(`文字 ${spell(tok.replace(/['‘’]/g, ''))}`)
+    else if (/^['‘’]/.test(tok)) {
+      const c = tok.replace(/['‘’]/g, '')
+      words.push(`文字 ${c.startsWith('\\') ? stringBody(c) : spell(c)}`)
+    }
     else if (/^#\s*include/.test(tok)) {
       const header = tok.replace(/^#\s*include\s*<|>$/g, '')
       words.push(`シャープ インクルード ${header.split('.').map(identifier).join(' ドット ')}`)

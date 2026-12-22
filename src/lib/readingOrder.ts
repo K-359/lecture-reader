@@ -33,6 +33,8 @@ export function withOverview(items: ReadingItem[], text: string): ReadingItem[] 
 
 /** これより狭い空白は、段や行の区切りとみなさない（ページの幅・高さに対する割合） */
 const MIN_GAP = 0.004
+/** 題の下の列とみなす幅（ページの幅に対する割合） */
+const COLUMN_WIDTH = 0.2
 const PAGE_NUMBER = /^\d{1,3}$/
 /** 図の縁からこの距離（ページの幅に対する割合）までにある短い行は、図のラベルとみなす */
 const LABEL_MARGIN = 0.025
@@ -77,6 +79,14 @@ function xyCut<T extends { box: Box }>(items: T[], aspect: number): T[] {
   if (items.length <= 1) return items
   const byY = splitByGaps(items, 'y')
   const byX = splitByGaps(items, 'x')
+  // 題などが左右の列の両方にかかっていると、縦の空白の帯が見えず、左右の行を交互に読んでしまう。列になっている所を先に切り出す
+  if (byX.groups.length === 1 && byY.groups.length > 2) {
+    const part = findColumns(byY.groups, aspect)
+    if (part) {
+      const [from, to] = part
+      return [byY.groups.slice(0, from), byY.groups.slice(from, to), byY.groups.slice(to)].flatMap((g) => xyCut(g.flat(), aspect))
+    }
+  }
   // 縦の空白は高さに対する割合なので、横の空白と同じ長さで比べられるように直す
   const yGap = byY.groups.length > 1 ? byY.gap * aspect : 0
   const xGap = byX.groups.length > 1 ? byX.gap : 0
@@ -85,6 +95,25 @@ function xyCut<T extends { box: Box }>(items: T[], aspect: number): T[] {
   }
   const groups = yGap >= xGap ? byY.groups : byX.groups
   return groups.flatMap((g) => xyCut(g, aspect))
+}
+
+const width = (items: { box: Box }[]) => Math.max(...items.map((i) => i.box.right)) - Math.min(...items.map((i) => i.box.left))
+
+/**
+ * 上下に並んだ行 rows のうち、左右の列に分かれている一番長い続き [何番目から, 何番目の手前まで]。なければ null。
+ * 列とみなすのは、列の間の空白が中のどの行間よりも広く、どの列にも幅のあるものが 2 つ以上並んでいるとき
+ * （幅の狭い列は、小さな表や図のラベルのことが多く、行ごとに読む方が分かりやすい）
+ */
+function findColumns<T extends { box: Box }>(rows: T[][], aspect: number): [number, number] | null {
+  for (let length = rows.length - 1; length >= 2; length--) {
+    for (let from = 0; from + length <= rows.length; from++) {
+      const items = rows.slice(from, from + length).flat()
+      const byX = splitByGaps(items, 'x')
+      if (byX.groups.length < 2 || byX.groups.some((g) => g.length < 2 || width(g) < COLUMN_WIDTH)) continue
+      if (byX.gap > splitByGaps(items, 'y').gap * aspect) return [from, from + length]
+    }
+  }
+  return null
 }
 
 function overlapRatio(a: Box, b: Box): number {
@@ -128,11 +157,14 @@ export async function readingItems(page: PDFPageProxy, figures: Box[] = []): Pro
   const imageItems: ReadingItem[] = images.filter((b) => !inFigure(b)).map((box) => ({ type: 'image', box }))
   const figureItems: ReadingItem[] = figures.map((box) => ({ type: 'figure', box }))
   const textItems: ReadingItem[] = text
-    // 画像の上に重ねて書かれた文字（画像の中のラベルなど）も、画像の説明に含まれる
-    .filter((t) => !images.some((img) => overlapRatio(t.box, img) > 0.8))
+    // 画像の上に重ねて書かれた短いラベルも、画像の説明に含まれる。文章は、下に絵（枠や背景）が敷いてあるだけの本文なので読む
+    .filter((t) => isBody(t) || !images.some((img) => overlapRatio(t.box, img) > 0.8))
     .flatMap((t) => outsideFigures(t, figures, aspect))
   return xyCut([...textItems, ...imageItems, ...figureItems], aspect)
 }
+
+/** 図のラベルではなく本文らしいか（文の終わりがある、1行が長い、3行以上ある） */
+const isBody = (t: TextHit) => t.lines.length >= 3 || t.lines.some((l) => /[。．]\s*$/.test(l) || l.length > LABEL_MAX_CHARS)
 
 type TextItem = Extract<ReadingItem, { type: 'text' }>
 

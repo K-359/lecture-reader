@@ -3,7 +3,8 @@ import type { ReadUnit } from './api'
 import { drawnTextRuns, type DrawnRun } from './drawnText'
 import { repairedPage } from './fontRepair'
 import { openPdfData } from './pdf'
-import { asExponent, normalizeKeepingSuperscripts, withoutSuperscripts } from './superscript'
+import { isCodeWord, looksLikeCode } from './codeSpeech'
+import { asExponent, normalizeKeepingMarks, withoutSuperscripts } from './superscript'
 
 /**
  * PDF に埋め込まれた文字データから、クリックした位置の「1行」や「まとまり」を取り出す。
@@ -24,7 +25,14 @@ type Run = {
   raised?: boolean
 }
 
-type Line = { text: string; box: Box; size: number; baseline: number }
+type Line = {
+  text: string
+  box: Box
+  size: number
+  baseline: number
+  /** 文字が抜け落ちた切れはしらしい */
+  cut?: boolean
+}
 
 export type TextHit = {
   text: string
@@ -49,6 +57,17 @@ const SYMBOL_BULLET = /^\s*[•・●○◦▪■□◆◇▶►‣\-–*]\s*/
  * 細い1文字だけのものは「•」とみなす（そうしないと箇条書きの区切りが分からず、リスト全体が1つのまとまりになる）
  */
 const UNMAPPED_MARK = /^[\u0080-\u009f\ue000-\uf8ff]$/
+
+/**
+ * 部首の文字（「⻑」U+2ED1 など）→ ふつうの漢字。見た目は同じだが別の文字で、NFKC でも直らないもの。
+ * フォントの文字の表では番号の小さい部首の方が選ばれやすく、日本語の PDF によく入っている
+ */
+const RADICALS: Record<string, string> = {
+  '⺟': '母', '⺠': '民', '⺩': '王', '⺫': '目', '⺬': '示', '⺮': '竹', '⺼': '月', '⻁': '虎', '⻄': '西', '⻆': '角',
+  '⻑': '長', '⻗': '雨', '⻘': '青', '⻝': '食', '⻡': '首', '⻣': '骨', '⻤': '鬼', '⻨': '麦', '⻩': '黄', '⻫': '斉',
+  '⻭': '歯', '⻯': '竜', '⻲': '亀',
+}
+const RADICAL = new RegExp(`[${Object.keys(RADICALS).join('')}]`, 'g')
 
 const linesCache = new WeakMap<PDFPageProxy, Promise<PageLines>>()
 
@@ -80,7 +99,7 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
     // 康熙部首（⼊⾨ など、見た目は同じでも別の文字）や全角英数を普通の文字にそろえ、
     // 空白の代わりに入っていることがある制御文字を空白にする。指数（²）はふつうの数字にしない（superscript.ts）
     // oxlint-disable-next-line no-control-regex -- 空白の代わりの制御文字をわざと拾う
-    const str = normalizeKeepingSuperscripts(item.str).replace(/[\u0000-\u001f\u007f]/g, ' ')
+    const str = normalizeKeepingMarks(item.str).replace(RADICAL, (c) => RADICALS[c]).replace(/[\u0000-\u001f\u007f]/g, ' ')
     if (str.trim() === '') continue
     const tx = Util.transform(viewport.transform, item.transform)
     const size = Math.hypot(tx[2], tx[3])
@@ -115,8 +134,7 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
     else groups.push([run])
   }
 
-  const lines: Line[] = groups.map((g) => {
-    g.sort((a, b) => a.box.left - b.box.left)
+  const lines: Line[] = splitColumns(groups, runs).map((g) => {
     let text = ''
     let prevRight = -Infinity
     for (const r of g) {
@@ -140,7 +158,8 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
 
   // 文字化けしている行があれば、埋め込みフォントから文字の対応表を直した PDF で取り出し直す（fontRepair.ts）。
   // 直した方が化けている行が少ないときだけ使う。直せなければ、化けた行は今まで通り AI で書き起こす
-  const garbledCount = (ls: Line[]) => ls.filter((l) => looksGarbled(l.text)).length
+  // 短い切れはし（「nt」）は、文字が抜け落ちた跡かもしれないので、ここでは化けている方に数えて、直せるか試す
+  const garbledCount = (ls: Line[]) => ls.filter((l) => looksGarbled(l.text) || FRAGMENT.test(l.text)).length
   const before = garbledCount(lines)
   if (before > 0) {
     const fixed = await repairedPage(page, openPdfData).catch(() => null)
@@ -148,8 +167,59 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
       const better = await buildLines(fixed)
       if (garbledCount(better.lines) < before) return better
     }
+    // 直すものがなかった。化けた行や意味のない切れはしがあるページでは、ほかの切れはしも抜け落ちた跡とみなす。
+    // そうでなければ、図の中の「t」や「if」「top」のような短い言葉なので、そのまま読む
+    const broken = lines.some((l) => looksGarbled(l.text) || (FRAGMENT.test(l.text) && !isShortWord(l.text)))
+    if (broken) for (const l of lines) l.cut = FRAGMENT.test(l.text)
   }
   return result
+}
+
+/** 段の間とみなす空白（文字の大きさに対する割合）。これより広く空いた所は、行にまとめる時点でもう分けてある */
+const GUTTER_MIN = 0.8
+/** 段の片側の幅（文字の大きさに対する割合）。これより狭いものは、段ではなく記号や番号の並びとみなす */
+const COLUMN_MIN = 6
+/** 同じ所で空いている行がこれより少なければ、段とはみなさない */
+const COLUMN_LINES = 4
+
+/**
+ * 段の間が文字 1〜1.5 個分ほどの 2 段組み（論文など）では、左右の段の行が 1 行につながってしまう。
+ * 右側が同じ位置から始まる行が何行も並び、その手前の空白をまたぐ文字がなければ、段の境目とみなして分ける。
+ * コードの右にそろえて書いたコメントは、コードと離さない
+ */
+function splitColumns(groups: Run[][], runs: Run[]): Run[][] {
+  type Cut = { group: Run[]; at: number; left: number; right: number; size: number }
+  const cuts: Cut[] = []
+  for (const group of groups) {
+    group.sort((a, b) => a.box.left - b.box.left)
+    let right = -Infinity
+    group.forEach((run, at) => {
+      const size = run.size
+      const wide = run.box.left - right > size * GUTTER_MIN && !run.raised
+      const end = Math.max(...group.map((r) => r.box.right))
+      if (at > 0 && wide && right - group[0].box.left > size * COLUMN_MIN && end - run.box.left > size * COLUMN_MIN) {
+        cuts.push({ group, at, left: right, right: run.box.left, size })
+      }
+      right = Math.max(right, run.box.right)
+    })
+  }
+  const chosen = new Map<Run[], number>()
+  for (const cut of cuts) {
+    if (chosen.has(cut.group)) continue
+    const same = cuts.filter((c) => Math.abs(c.right - cut.right) < cut.size * 0.3)
+    if (same.length < COLUMN_LINES) continue
+    const left = Math.max(...same.map((c) => c.left))
+    const top = Math.min(...same.map((c) => c.group[0].box.top))
+    const bottom = Math.max(...same.map((c) => c.group[0].box.bottom))
+    const crossed = runs.some((r) => r.box.top < bottom && r.box.bottom > top && r.box.left < left - 1 && r.box.right > cut.right + 1)
+    if (crossed || left >= cut.right) continue
+    if (same.some((c) => looksLikeCode(c.group.map((r) => r.str).join(' ')))) continue
+    for (const c of same) if (!chosen.has(c.group)) chosen.set(c.group, c.at)
+  }
+  return groups.flatMap((g) => {
+    const at = chosen.get(g)
+    return at === undefined ? [g] : [g.slice(0, at), g.slice(at)]
+  })
 }
 
 /**
@@ -281,21 +351,34 @@ function similarSize(a: Line, b: Line): boolean {
 const COMMON_CHAR =
   /[\x20-\x7e\u00a0-\u00ff\u2000-\u206f\u2100-\u214f\u2190-\u22ff\u2460-\u24ff\u2500-\u25ff\u2605\u2606\u2610-\u2612\u2713\u2714\u2716\u3000-\u30ff\u4e00-\u9fff\uff00-\uffef]/u
 const GREEK = /[\u0391-\u03a9\u03b1-\u03c9]/u
-/** 小文字の英字だけの短い切れはし。文字が抜け落ちた跡のことが多い */
+/** 小文字の英字だけの短い切れはし。文字が抜け落ちた跡のことがある（「count」→「nt」） */
 const FRAGMENT = /^[a-z][a-z ]{0,3}$/
+
+/** 資料によく出てくる短い英単語（予約語・関数名は codeSpeech.ts） */
+const SHORT_WORDS = new Set(
+  ('a an and any arg as at avg bar bit bool box buf bus but by byte cat cd cmd cnt copy cp data day del dir disk down echo edge ' +
+    'end exit exp fail false file flag fork from full get gcc goal grep head heap help high id idx in init io is item it join key ' +
+    'kill last left len line link list load lock log logo loop low ls make man map max mem mid min mode move mv name new next no node ' +
+    'not null num of off ok old on open or out page pass path pid pipe pop post prev proc ps ptr push put pwd quit rand read ready ' +
+    'recv ref reg rm root row run save sec seed seek self send set sin size skip sort sqrt src stat step stop str sub sum swap sync ' +
+    'tab tail task temp test text the then time tmp to top tree trap try type uint up use user val var via vim wait wake with work wsl ' +
+    'x y yes zero').split(' '),
+)
+/** 「t」「e c」のような記号の名前か、意味のある短い言葉か */
+const isShortWord = (text: string) => text.split(' ').every((w) => w.length === 1 || isCodeWord(w) || SHORT_WORDS.has(w))
 
 /**
  * 文字化けしているか。対応表が壊れた PDF では「⚄ᡞ኱Ꮫ」「φϫιη」のように、
  * 講義資料にまず出てこない文字（エチオピア文字・康熙部首以外の拡張漢字・コプト文字など）が混ざる。
  * そういう文字が1つでもあれば化けているとみなす。ギリシャ文字は数式にも出てくるので、多いときだけ
  */
-function looksGarbled(raw: string): boolean {
+function looksGarbled(raw: string, cut = false): boolean {
   const text = withoutSuperscripts(raw)
   const chars = [...text.replace(/\s/g, '')]
   if (chars.length === 0) return true
   if (text.includes('\ufffd')) return true
   // 対応表にない文字が空白として取り出され、「count」が「nt」のように一部だけ残ることがある
-  if (FRAGMENT.test(text)) return true
+  if (cut && FRAGMENT.test(text)) return true
   let greek = 0
   for (const c of chars) {
     if (COMMON_CHAR.test(c)) continue
@@ -353,7 +436,7 @@ function toHit(picked: Line[], width: number, height: number): TextHit | null {
   if (text === '') return null
   return {
     text,
-    garbled: looksGarbled(text),
+    garbled: looksGarbled(text, picked.some((l) => l.cut)),
     lines: picked.map((l, i) => (i === 0 ? l.text.replace(SYMBOL_BULLET, '') : l.text)),
     boxes: picked.map((l) => ({
       left: l.box.left / width,

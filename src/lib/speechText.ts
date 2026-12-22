@@ -31,6 +31,9 @@ const SYMBOLS: [RegExp, string][] = [
   [/[>＞]/g, ' 大なり '],
 ]
 
+/** ① → 1 */
+const circled = (c: string) => c.charCodeAt(0) - '①'.charCodeAt(0) + 1
+
 export function toSpeakable(text: string): string {
   return text
     .split('\n')
@@ -45,6 +48,8 @@ function proseToSpeakable(text: string): string {
   let out = text.replace(/([=\-~*＝ー－])\1{2,}/g, ' ')
   out = out.replace(/[₀-₉]/g, (c) => String(SUBSCRIPT.indexOf(c)))
   out = speakSuperscripts(out, letterName)
+  // 行の頭の丸数字は項目の番号。「③3つの値」が「33つの値」と聞こえないよう、間を空けて読む
+  out = out.replace(/^\s*[①-⑳]\s*/, (m) => `${circled(m.trim())}、`).replace(/[①-⑳]/g, (c) => ` ${circled(c)} `)
   for (const [re, word] of SYMBOLS) out = out.replace(re, word)
   return out.replace(/\s+/g, ' ').trim()
 }
