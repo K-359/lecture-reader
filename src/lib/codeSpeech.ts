@@ -4,6 +4,7 @@
  *
  * 記号は省略せずに名前で読む（学生が同じコードを書けるように）。文字列とコメントの中の日本語はそのまま読む。
  */
+import { speakExponent, SUPERSCRIPT_CHARS } from './superscript'
 
 /** よく出るキーワード・関数名。音声合成に任せると英字を1文字ずつ読んだりするので、読み方を決めておく */
 const WORDS: Record<string, string> = {
@@ -101,7 +102,10 @@ const LETTERS: Record<string, string> = {
   u: 'ユー', v: 'ブイ', w: 'ダブリュー', x: 'エックス', y: 'ワイ', z: 'ゼット',
 }
 
-const spell = (s: string) => [...s].map((c) => LETTERS[c.toLowerCase()] ?? c).join('')
+/** 英字1文字の読み方（n →「エヌ」） */
+export const letterName = (c: string) => LETTERS[c.toLowerCase()] ?? c
+
+const spell = (s: string) => [...s].map(letterName).join('')
 
 /** 文字列の中身。日本語はそのまま、書式（%d）とエスケープ（\n）は名前で読む */
 function stringBody(s: string): string {
@@ -128,6 +132,7 @@ const TOKEN = new RegExp(
     String.raw`\+\+|--|==|!=|<=|>=|&&|\|\||[+\-*/%]=|->`,
     String.raw`[A-Za-z_]\w*`,
     String.raw`\d+(?:\.\d+)?`,
+    `[${SUPERSCRIPT_CHARS}]+`, // 指数（「2¹⁰」の ¹⁰）
     String.raw`\s+`,
     String.raw`.`,
   ].join('|'),
@@ -143,11 +148,12 @@ export function codeLineToSpeech(line: string, prose: (s: string) => string = (s
     else if (tok.startsWith('/*')) words.push(`、コメント、${prose(tok.replace(/^\/\*|\*\/$/g, '').trim())}、`)
     else if (/^["“”]/.test(tok)) words.push(`文字列、${stringBody(tok.replace(/^["“”]|["“”]$/g, ''))}、`)
     else if (/^['‘’]/.test(tok)) words.push(`文字 ${spell(tok.replace(/['‘’]/g, ''))}`)
-    else if (tok.startsWith('#')) {
+    else if (/^#\s*include/.test(tok)) {
       const header = tok.replace(/^#\s*include\s*<|>$/g, '')
       words.push(`シャープ インクルード ${header.split('.').map(identifier).join(' ドット ')}`)
     } else if (/^[A-Za-z_]/.test(tok)) words.push(identifier(tok))
     else if (/^\d/.test(tok)) words.push(tok)
+    else if (SUPERSCRIPT_CHARS.includes(tok[0])) words.push(speakExponent(tok, letterName))
     else words.push(OPERATORS[tok] ?? tok)
   }
   const spoken = words.join(' ').replace(/\s*、\s*/g, '、').replace(/、+/g, '、').replace(/^、|、$/g, '')

@@ -3,6 +3,7 @@ import type { ReadUnit } from './api'
 import { drawnTextRuns, type DrawnRun } from './drawnText'
 import { repairedPage } from './fontRepair'
 import { openPdfData } from './pdf'
+import { asExponent, normalizeKeepingSuperscripts, withoutSuperscripts } from './superscript'
 
 /**
  * PDF に埋め込まれた文字データから、クリックした位置の「1行」や「まとまり」を取り出す。
@@ -14,7 +15,14 @@ import { openPdfData } from './pdf'
 
 export type Box = { left: number; top: number; right: number; bottom: number }
 
-type Run = { str: string; box: Box; size: number; baseline: number }
+type Run = {
+  str: string
+  box: Box
+  size: number
+  baseline: number
+  /** 右上に小さく置かれた字（指数など） */
+  raised?: boolean
+}
 
 type Line = { text: string; box: Box; size: number; baseline: number }
 
@@ -70,9 +78,9 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
   for (const item of content.items) {
     if (!('str' in item)) continue
     // 康熙部首（⼊⾨ など、見た目は同じでも別の文字）や全角英数を普通の文字にそろえ、
-    // 空白の代わりに入っていることがある制御文字を空白にする
+    // 空白の代わりに入っていることがある制御文字を空白にする。指数（²）はふつうの数字にしない（superscript.ts）
     // oxlint-disable-next-line no-control-regex -- 空白の代わりの制御文字をわざと拾う
-    const str = item.str.normalize('NFKC').replace(/[\u0000-\u001f\u007f]/g, ' ')
+    const str = normalizeKeepingSuperscripts(item.str).replace(/[\u0000-\u001f\u007f]/g, ' ')
     if (str.trim() === '') continue
     const tx = Util.transform(viewport.transform, item.transform)
     const size = Math.hypot(tx[2], tx[3])
@@ -86,6 +94,8 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
       box: { left, right: left + item.width, top: baseline - size * 0.9, bottom: baseline + size * 0.2 },
     })
   }
+
+  attachRaised(runs)
 
   // 上から順、同じ高さなら左から順に並べ、ベースラインがそろっていて横に続いているものを1行にまとめる
   runs.sort((a, b) => a.baseline - b.baseline || a.box.left - b.box.left)
@@ -111,11 +121,12 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
     let prevRight = -Infinity
     for (const r of g) {
       // 離れて置かれた英数字どうしの間にだけ空白を入れる（日本語の間には入れない）
-      if (text && r.box.left - prevRight > r.size * 0.2 && needsSpace(text, r.str)) text += ' '
+      if (text && !r.raised && r.box.left - prevRight > r.size * 0.2 && needsSpace(text, r.str)) text += ' '
       text += r.str
       prevRight = r.box.right
     }
-    const sizes = g.map((r) => r.size).sort((a, b) => a - b)
+    // 行の文字の大きさは、指数を除いて決める
+    const sizes = (g.some((r) => !r.raised) ? g.filter((r) => !r.raised) : g).map((r) => r.size).sort((a, b) => a - b)
     return {
       text: text.replace(/\s+/g, ' ').trim(),
       box: g.map((r) => r.box).reduce(union),
@@ -139,6 +150,76 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
     }
   }
   return result
+}
+
+/**
+ * 右上に小さく置かれた字（「2¹⁰」の 10、「O(n²)」の 2 など）を、すぐ左の文字と同じ行に入れ、指数なら上付きの文字にする。
+ * 上がる高さは文字の大きさの 30%（PowerPoint）〜 40%（LaTeX）ほど、大きさは 7 割ほど。ふりがなはもっと上にあるので入らない
+ */
+function attachRaised(runs: Run[]) {
+  const ordered = [...runs].sort((a, b) => a.box.left - b.box.left)
+  /** run のすぐ左で終わる字のうち、ok に合う一番近いもの */
+  const leftOf = (run: Run, ok: (b: Run) => boolean) => {
+    let best: Run | undefined
+    let bestGap = Infinity
+    for (const b of ordered) {
+      if (b.box.left >= run.box.left) break
+      const gap = Math.abs(run.box.left - b.box.right)
+      if (gap >= bestGap || gap >= Math.max(b.size, run.size) * 0.35 || !ok(b)) continue
+      best = b
+      bestGap = gap
+    }
+    return best
+  }
+  /** a が b の右上に小さく置かれているか */
+  const above = (a: Run, b: Run) => {
+    const ratio = a.size / b.size
+    const rise = (b.baseline - a.baseline) / b.size
+    return ratio > 0.4 && ratio < 0.85 && rise > 0.15 && rise < 0.65
+  }
+  /** 本文の字と、その右上に並んでいる小さい字（「n−1」は n・−・1 に分かれていることがある）。stacked: 指数にさらに指数が付いている */
+  const found = new Map<Run, { base: Run; parts: Run[]; baseline: number; stacked: boolean }>()
+  for (const run of ordered) {
+    const prev = leftOf(run, (b) => {
+      const f = found.get(b)
+      return Boolean(f) && Math.abs(f!.baseline - run.baseline) < run.size * 0.1 && Math.abs(b.size - run.size) < run.size * 0.1
+    })
+    const group = prev && found.get(prev)
+    if (group) {
+      group.parts.push(run)
+      found.set(run, group)
+      continue
+    }
+    const base = leftOf(run, (b) => above(run, b))
+    const under = base && found.get(base)
+    if (under) {
+      under.parts.push(run)
+      under.stacked = true
+      found.set(run, under)
+    } else if (base) found.set(run, { base, parts: [run], baseline: run.baseline, stacked: false })
+  }
+  for (const { base, parts, stacked } of new Set(found.values())) {
+    const left = parts[0].box.left
+    const right = parts[parts.length - 1].box.right
+    // 真下にも小さい字があれば、分数や「上下に付いた添え字」なので、指数とは決めつけない
+    const below = runs.some(
+      (r) =>
+        r !== base &&
+        r.size < base.size * 0.85 &&
+        r.baseline > base.baseline + base.size * 0.08 &&
+        r.baseline < base.baseline + base.size * 0.8 &&
+        Math.min(r.box.right, right) - Math.max(r.box.left, left) > 0,
+    )
+    const raised = parts.map((r) => r.str).join('')
+    let exponent = asExponent(base.str.trimEnd(), raised)
+    // 文字だけでは正しく表せない形は「^」を付けておく。式とみなされて、AI がページの画像を見て読み方を直す
+    if (exponent !== null && (below || stacked)) exponent = `^${raised}`
+    parts.forEach((r, i) => {
+      r.raised = true
+      r.baseline = base.baseline
+      if (exponent !== null) r.str = i === 0 ? exponent : ''
+    })
+  }
 }
 
 /**
@@ -208,7 +289,8 @@ const FRAGMENT = /^[a-z][a-z ]{0,3}$/
  * 講義資料にまず出てこない文字（エチオピア文字・康熙部首以外の拡張漢字・コプト文字など）が混ざる。
  * そういう文字が1つでもあれば化けているとみなす。ギリシャ文字は数式にも出てくるので、多いときだけ
  */
-function looksGarbled(text: string): boolean {
+function looksGarbled(raw: string): boolean {
+  const text = withoutSuperscripts(raw)
   const chars = [...text.replace(/\s/g, '')]
   if (chars.length === 0) return true
   if (text.includes('\ufffd')) return true

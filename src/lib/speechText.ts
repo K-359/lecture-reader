@@ -4,10 +4,12 @@
  * （VLM の結果はすでに読み方に直っているので、通しても変わらない）
  * プログラムのコードの行は、記号を省略せずに名前で読む（codeSpeech.ts）。
  */
-import { codeLineToSpeech, looksLikeCode } from './codeSpeech'
+import { codeLineToSpeech, letterName, looksLikeCode } from './codeSpeech'
+import { speakSuperscripts, SUPERSCRIPT_CHARS } from './superscript'
 
 const SUBSCRIPT = '₀₁₂₃₄₅₆₇₈₉'
-const SUPERSCRIPT: Record<string, string> = { '²': 'の2乗', '³': 'の3乗', 'ⁿ': 'のエヌ乗' }
+/** 決まった置き換えでは読みにくい記号（式・不等号・矢印・指数など） */
+const HARD = new RegExp(`[=<>≦≧≤≥≠±×÷√∑Σ∫∞^→←⇒⇔₀₁₂₃₄₅₆₇₈₉${SUPERSCRIPT_CHARS}]|\\d\\s*[/*]\\s*\\d|\\d\\s*[+-]\\s*\\d`)
 
 const SYMBOLS: [RegExp, string][] = [
   [/≠/g, ' ノットイコール '],
@@ -42,7 +44,7 @@ function proseToSpeakable(text: string): string {
   // 「===見出し===」「-----」のような、同じ記号を3つ以上並べた飾りは読まない
   let out = text.replace(/([=\-~*＝ー－])\1{2,}/g, ' ')
   out = out.replace(/[₀-₉]/g, (c) => String(SUBSCRIPT.indexOf(c)))
-  out = out.replace(/[²³ⁿ]/g, (c) => SUPERSCRIPT[c])
+  out = speakSuperscripts(out, letterName)
   for (const [re, word] of SYMBOLS) out = out.replace(re, word)
   return out.replace(/\s+/g, ' ').trim()
 }
@@ -53,5 +55,5 @@ function proseToSpeakable(text: string): string {
  */
 export function needsAiReading(line: string): boolean {
   if (looksLikeCode(line)) return false
-  return /[=<>≦≧≤≥≠±×÷√∑Σ∫∞^→←⇒⇔²³ⁿ₀₁₂₃₄₅₆₇₈₉]|\d\s*[/*]\s*\d|\d\s*[+-]\s*\d/.test(line)
+  return HARD.test(line)
 }
