@@ -3,7 +3,7 @@ import { test } from 'node:test'
 
 // サーバーだけの確認。npx tsx --test --test-force-exit e2e/server.test.ts
 process.env.ANTHROPIC_API_KEY = 'test'
-const { app, withoutRemarks } = await import('../server/app.ts')
+const { app, finishedItems, toSteps, withoutRemarks } = await import('../server/app.ts')
 
 const img = { pageImage: 'aaaa', detailImage: 'aaaa', pageWidth: 1000, pageHeight: 600 }
 
@@ -78,4 +78,14 @@ test('公開版: ログインの公開鍵を取れなかっただけなら、ロ
 test('書き起こしに混ざった、AI の断り書き（赤い四角のこと）を除く', () => {
   assert.equal(withoutRemarks('見出しは赤い四角の外にあるため、含めません。\n合計を求める。'), '合計を求める。')
   assert.equal(withoutRemarks('赤い玉を取り出す確率を求める。'), '赤い玉を取り出す確率を求める。')
+})
+
+test('図のくわしい説明: 書き終わった文だけを順に取り出し、押した位置の印の話は除く', () => {
+  const whole = '{"steps":[{"check":"根元=A {1}","text":"Aから\\"B\\"へ進みます。","box":[0,0,500,300]},{"check":"","text":"赤い丸の部分は中央です。","box":[]},{"check":"","text":"Bで終わります。","box":[]}]}'
+  const size = { width: 1000, height: 600 }
+  const at = (end: number) => toSteps(finishedItems(whole.slice(0, end), 'steps'), size).map((s) => s.text)
+  assert.deepEqual(at(whole.indexOf('B\\"へ')), [])
+  assert.deepEqual(at(whole.indexOf('},{') + 1), ['Aから"B"へ進みます。'])
+  assert.deepEqual(at(whole.length), ['Aから"B"へ進みます。', 'Bで終わります。'])
+  assert.deepEqual(toSteps(finishedItems(whole, 'steps'), size)[0].box, { left: 0, top: 0, right: 0.5, bottom: 0.5 })
 })

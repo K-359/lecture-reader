@@ -223,3 +223,14 @@ test('短い見出しと次の行の間、「ü」の印、1 字ずつ離した�
   expect.soft(all).not.toContain('ü')
   expect.soft(all).toContain('ネットに入力')
 })
+
+test('式のまとまりに離れた図の字が混ざっても、図の余白を押せば図を説明する', async ({ app }) => {
+  // AI が、右の式のまとまりに、左の図の軸の名前「高さ」まで入れてきた
+  app.api.set('/api/math', (c) => ({ body: { items: [{ lines: numbers(c.body.lines, '高さ', 'A + B = 9'), text: '$A+B=9$', say: '' }] } }))
+  await app.open(makePdf([{ items: [title('図と式'), t('高さ', 60, 150), { rect: [60, 190, 380, 280] }, t('A + B = 9', 620, 420)] }]))
+  await expect.poll(() => app.api.of('/api/math').length, { timeout: 4000 }).toBe(1)
+  await app.page.waitForTimeout(200)
+  expect(await said(app, () => app.press(0.3, 0.6))).toContain('図のひとことです')
+  // 混ざった字は、読み落とさずに別に読む
+  expect(await said(app, () => app.press(0.08, 0.3))).toContain('高さ')
+})
