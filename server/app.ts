@@ -371,14 +371,18 @@ function figureBox(raw: unknown, target: ExplainTarget, size: ImageSize): Box | 
 }
 
 /** くわしい説明の文を確かめて整える */
-function toSteps(raw: unknown, size: ImageSize): Step[] {
+export function toSteps(raw: unknown, size: ImageSize): Step[] {
   if (!Array.isArray(raw)) return []
   return raw.flatMap((s: unknown): Step[] => {
     const o = s as Record<string, unknown> | null
     const text = typeof o?.text === 'string' ? o.text.trim() : ''
-    return text ? [{ text, box: toBox(o?.box, size) }] : []
+    // 押した位置の印を、図の一部のように話してしまった文は使わない
+    return text && !MARK_WORDS.test(text) ? [{ text, box: toBox(o?.box, size) }] : []
   })
 }
+
+/** 画像に描き足した印（capture.ts）のことを言っている言葉 */
+const MARK_WORDS = /赤い?(?:丸|円|印)(?:の|が|は|で|を|に|付近)|指した(?:場所|位置|所)/
 
 /** モデルの返した JSON を確かめて整える */
 function toExplanation(raw: unknown, target: ExplainTarget, size: ImageSize): Explanation | null {
@@ -399,6 +403,32 @@ function parseReply(response: Anthropic.Message): unknown {
   }
 }
 
+/** 書きかけの JSON から、配列の欄 key の、書き終わった要素（{…}）だけを取り出す */
+export function finishedItems(snapshot: string, key: string): unknown[] {
+  const m = new RegExp(`"${key}"\\s*:\\s*\\[`).exec(snapshot)
+  if (!m) return []
+  const out: unknown[] = []
+  let depth = 0
+  let start = -1
+  let quoted = false
+  for (let i = m.index + m[0].length; i < snapshot.length; i++) {
+    const ch = snapshot[i]
+    if (quoted) {
+      if (ch === '\\') i++
+      else if (ch === '"') quoted = false
+    } else if (ch === '"') quoted = true
+    else if (ch === '{' && depth++ === 0) start = i
+    else if (ch === '}' && --depth === 0) {
+      try {
+        out.push(JSON.parse(snapshot.slice(start, i + 1)))
+      } catch {
+        return out
+      }
+    } else if (ch === ']' && depth === 0) break
+  }
+  return out
+}
+
 /** くわしい説明が要らないもの（書き起こしだけの文章と、何もない場所） */
 const NO_STEPS: readonly Kind[] = ['text', 'none']
 
@@ -406,7 +436,8 @@ const NO_STEPS: readonly Kind[] = ['text', 'none']
  * 図を説明する。ひとこととくわしい説明を、別々に同時に頼む（SUMMARY_ONLY・STEPS_ONLY の説明を参照）。
  * 返事は1行1つの JSON（NDJSON）で、できたものから送る。
  * - {"type":"summary", kind, summary, bbox}: ひとことと図の範囲。先に送る
- * - {"type":"done", kind, summary, bbox, steps}: くわしい説明までそろったら送る
+ * - {"type":"step", text, box}: くわしい説明の 1 文。書けたものから順に送る
+ * - {"type":"done", kind, summary, bbox, steps}: くわしい説明までそろったら送る（step で送ったものも含む全部）
  * - {"type":"error", error}: 途中で失敗したとき
  */
 app.post('/api/explain', async (c) => {
@@ -432,18 +463,29 @@ app.post('/api/explain', async (c) => {
     },
     { signal: stop.signal },
   )
-  const detailing = client().messages.create(
+  const drafting = client().messages.stream(
     {
       model: model(),
       max_tokens: 8000,
-      // 考えずに書かせると、矢印の行き先や点の位置をよく間違える。ひとことを読んでいる間に考えさせる
-      thinking: { type: 'adaptive' },
-      output_config: { effort: 'low', format: { type: 'json_schema', schema: EXPLAIN_STEPS_SCHEMA } },
+      thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
+      output_config: { effort: 'medium', format: { type: 'json_schema', schema: EXPLAIN_STEPS_SCHEMA } },
       system: EXPLAIN_SYSTEM_PROMPT,
       messages: messages(STEPS_ONLY),
     },
     { signal: stop.signal, timeout: AI_LONG_TIMEOUT_MS },
   )
+  // くわしい説明は、書けた文から順に送る（残りは、読んでいる間に届く）
+  const drafted: Step[] = []
+  let onStep: () => void = () => undefined
+  let firstStepMs = 0
+  drafting.on('text', (_delta, snapshot) => {
+    const steps = toSteps(finishedItems(snapshot, 'steps'), size)
+    if (steps.length <= drafted.length) return
+    firstStepMs ||= Date.now() - startedAt
+    drafted.push(...steps.slice(drafted.length))
+    onStep()
+  })
+  const detailing = drafting.finalMessage()
   // ひとことを待つ間に失敗しても、だれも受け取っていない例外にしない（あとで受け取る）
   detailing.catch(() => undefined)
   c.req.raw.signal.addEventListener('abort', () => stop.abort(), { once: true })
@@ -482,11 +524,21 @@ app.post('/api/explain', async (c) => {
       await send({ type: 'done', kind, summary, bbox, steps: [] })
       return
     }
+    let sent = 0
+    let sending = Promise.resolve()
+    onStep = () => {
+      for (; sent < drafted.length; sent++) {
+        const step = drafted[sent]
+        sending = sending.then(() => send({ type: 'step', ...step })).then(() => undefined)
+      }
+    }
+    onStep()
     try {
       const response = await detailing
+      await sending
       const steps = toSteps((parseReply(response) as Record<string, unknown> | null)?.steps, size)
       console.log(
-        `[explain] summary ${summaryMs}ms / done ${Date.now() - startedAt}ms ${body.target.type} ${kind} model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
+        `[explain] summary ${summaryMs}ms / step1 ${firstStepMs}ms / done ${Date.now() - startedAt}ms ${body.target.type} ${kind} model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
       )
       if (response.stop_reason === 'refusal' || steps.length === 0) await send({ type: 'error', error: '図のくわしい説明を作れませんでした。' })
       else await send({ type: 'done', kind, summary, bbox, steps })

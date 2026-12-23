@@ -50,11 +50,12 @@ export type Explanation = ExplainSummary & {
 
 type ExplainLine =
   | ({ type: 'summary' } & ExplainSummary)
+  | ({ type: 'step' } & ExplainStep)
   | ({ type: 'done' } & Explanation)
   | { type: 'error'; error: string }
 
 /**
- * 図を説明させる。ひとこと（summary）が先に届いたら onSummary を呼び、くわしい説明まで全部そろったら返す。
+ * 図を説明させる。ひとこと（summary）が先に届いたら onSummary を呼び、くわしい説明は 1 文ごとに onStep を呼び、くわしい説明まで全部そろったら返す。
  * 返事は1行1つの JSON（サーバーの /api/explain を参照）
  */
 export async function explainAt(
@@ -64,6 +65,8 @@ export async function explainAt(
   onSummary?: (s: ExplainSummary) => void,
   /** ページの文字。図の中の記号や値が何を表すかを確かめるのに使う */
   pageText = '',
+  /** くわしい説明の 1 文が書けるたびに呼ぶ */
+  onStep?: (step: ExplainStep) => void,
 ): Promise<Explanation> {
   const res = await apiFetch('/api/explain', {
     method: 'POST',
@@ -88,6 +91,7 @@ export async function explainAt(
       if (!line) continue
       const msg = JSON.parse(line) as ExplainLine
       if (msg.type === 'summary') onSummary?.({ ...msg, summary: markMath(msg.summary) })
+      else if (msg.type === 'step') onStep?.({ text: markMath(msg.text), box: msg.box })
       else if (msg.type === 'done') {
         return { ...msg, summary: markMath(msg.summary), steps: msg.steps.map((st) => ({ ...st, text: markMath(st.text) })) }
       }

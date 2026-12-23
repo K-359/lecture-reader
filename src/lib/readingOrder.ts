@@ -191,7 +191,12 @@ function withFormulas(text: TextItem[], math: MathItem[], aspect: number): TextI
     // プログラムのコードは、記号まで名前で読む（codeSpeech.ts）ので、文字データのまま使う
     if (m.lines.some((b) => looksLikeCode(rawOf(b)?.line ?? ''))) return []
     // 番号を間違えて、関係のない文の行を入れてくることがある。書き起こしに出てこない文は入れない。文字データにない範囲は、画像で貼られた式
-    const own = m.lines.map((b) => rawOf(b) ?? { box: b, line: '', math: true }).filter((l) => (l.math && (l.line.match(KANA_KANJI)?.length ?? 0) < 8) || (coverage(l.line, m.text) ?? 1) >= 0.75)
+    // （図の軸の名前のような短い字も、書き起こしにその言葉がなければ入れない）
+    const stray = (line: string) => {
+      const words = (line.match(KANA_KANJI) ?? []).join('')
+      return words.length > 0 && words.length < 4 && !(m.text.match(KANA_KANJI) ?? []).join('').includes(words)
+    }
+    const own = m.lines.map((b) => rawOf(b) ?? { box: b, line: '', math: true }).filter((l) => !stray(l.line)).filter((l) => (l.math && (l.line.match(KANA_KANJI)?.length ?? 0) < 8) || (coverage(l.line, m.text) ?? 1) >= 0.75)
     return own.length ? [{ own, formula: { text: m.text, say: m.say } }] : []
   })
   /** 書き起こした式のすぐ近くにあるか（分数の上下・行列の中の数など） */

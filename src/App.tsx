@@ -42,6 +42,7 @@ import {
   type VoiceEngine,
   type VoicevoxStyle,
 } from './lib/speech'
+import { LiveSteps } from './lib/liveSteps'
 import { displayText, hitSegments, joinSegments, type Segment } from './lib/segments'
 import { useHoldRepeat } from './lib/useHoldRepeat'
 import { needsAiReading } from './lib/speechText'
@@ -65,14 +66,16 @@ type Figure = {
   summary: string
   steps: ExplainStep[]
   showing: 'summary' | 'detail'
+  /** くわしい説明を、まだ書いている途中（steps は届いた分だけ） */
+  partial?: boolean
 }
 
-/** 説明している途中の図。ひとことは届いたが、くわしい説明はまだ届いていない */
+/** 説明している途中の図。ひとことは届いたが、くわしい説明はまだ書き終わっていない */
 type Explaining = {
   pageNumber: number
   box: Box | null
   controller: AbortController
-  /** くわしい説明が届くのを待って読む */
+  /** くわしい説明を、届いた文から読む */
   waitForDetail: () => void
 }
 
@@ -95,13 +98,24 @@ function inside(b: Box, x: number, y: number) {
   return x >= b.left && x <= b.right && y >= b.top && y <= b.bottom
 }
 
+/**
+ * 式のどれかの行のすぐ近くか（分数の線や行列のかっこの所）。式の範囲は、離れた行が混ざると図の上まで広がることがあるので、
+ * 範囲の中というだけでは、その式を押したとはみなさない
+ */
+function nearLine(hit: TextHit, x: number, y: number) {
+  return hit.boxes.some((b) => {
+    const height = b.bottom - b.top
+    return y > b.top - height * 1.5 && y < b.bottom + height * 1.5 && x > b.left - 0.09 && x < b.right + 0.09
+  })
+}
+
 const brokenMessage = (n: number) => `${n}ページ目は、壊れていて開けません。ほかのページへ進んでください。`
 
 /** 読むもののないページで覚えておく場所 */
 const NOWHERE: Box = { left: 0, top: 0, right: 0, bottom: 0 }
 
 /** 先読みで頼んである図の説明。ひとことは、くわしい説明より先に届く */
-type PendingExplanation = { summary: Promise<ExplainSummary>; full: Promise<Explanation> }
+type PendingExplanation = { summary: Promise<ExplainSummary>; full: Promise<Explanation>; live: LiveSteps }
 
 /** 先読みした図の説明を探すための名前（PDF・ページ・範囲） */
 function figureKey(docId: string | null, page: number, b: Box): string {
@@ -890,6 +904,44 @@ export default function App() {
     [engine, rate, currentSpeaker, azureVoice, voiceEnded],
   )
 
+  /** 図のくわしい説明を、届いた文から順に読む。読んでいる文が話している部品を光らせる */
+  const saySteps = useCallback(
+    (startedAt: number, then: () => void) => {
+      const gen = ++speakGenRef.current
+      let boxes: (Box | null)[] = []
+      let starts: number[] = []
+      voiceOnRef.current = true
+      setStatus({ kind: 'speaking' })
+      setVoiceMs(null)
+      setVoiceNotice('')
+      const feed = speakStream({
+        engine,
+        rate,
+        speaker: currentSpeaker,
+        azureVoice,
+        onStart: () => setVoiceMs(performance.now() - startedAt),
+        onProgress: (offset) => {
+          let i = 0
+          while (i + 1 < starts.length && starts[i + 1] <= offset) i++
+          setFocus(boxes[i] ?? null)
+        },
+        onEnd: () => voiceEnded(gen, then),
+        onFallback: (message) => setVoiceNotice(`${message}（ブラウザの声で読みます）`),
+        onNotice: setVoiceNotice,
+      })
+      /** つないだ文。文が増えても、前の文の位置は変わらない */
+      const join = (steps: ExplainStep[]) => {
+        const all = joinSegments(steps.map((st) => ({ ...st, text: /[。！？!?]\s*$/.test(st.text) ? st.text : `${st.text}。` })))
+        if (boxes.length === 0 && gen === speakGenRef.current) setFocus(all.parts.find((part) => part.box)?.box ?? null)
+        boxes = all.parts.map((part) => part.box)
+        starts = all.starts
+        return all.joined
+      }
+      return { update: (steps: ExplainStep[]) => feed.update(join(steps)), end: (steps: ExplainStep[]) => feed.end(join(steps)) }
+    },
+    [engine, rate, currentSpeaker, azureVoice, voiceEnded],
+  )
+
   /** 失敗を、画面と声で伝える。声が鳴っている間なら、それが終わってから言う */
   const report = (message: string) => {
     setProblem(message)
@@ -980,35 +1032,64 @@ export default function App() {
     const id = docId
     let spoken = false
     let saved = false
-    // くわしい説明は、ひとことを読み始めたあとに届くことがあるので、届くのを待てるようにしておく
-    type Detail = { figure: Figure | null; failed?: string }
-    let detailReady: (d: Detail) => void = () => undefined
-    const detail = new Promise<Detail>((resolve) => (detailReady = resolve))
+    let live = new LiveSteps()
     let waiting = false
-    /** くわしい説明が届くのを待って読む。なければ none をする */
+    /** 読んだひとこと */
+    let told: ExplainSummary | null = null
+    /** 途中まで書けた図の説明 */
+    const partOf = (from: LiveSteps, showing: Figure['showing']): Figure | null =>
+      told && { pageNumber: pageNum, box: told.bbox, summary: told.summary, steps: from.steps, showing, partial: from.state === 'writing' }
+    /** くわしい説明を読んでいる声の番号 */
+    let detailGen = -1
+    /** くわしい説明を、届いた文から読む。なければ none をする */
     const waitForDetail = (none: () => void) => {
       waiting = true
-      const gen = speakGenRef.current
-      // 届くまで、引きに戻らずに待つ
+      const from = live
+      let gen = speakGenRef.current
+      let voice: ReturnType<typeof saySteps> | null = null
+      // 最初の文が届くまで、引きに戻らずに待つ
       setStatus({ kind: 'reading' })
-      void detail.then(({ figure: f, failed }) => {
-        if (gen !== speakGenRef.current) return
-        if (f) showDetail(f)
-        else if (failed) {
-          setProblem(failed)
-          sayParts([{ text: failed, box: null }], undefined, readOn)
-        } else none()
+      from.watch(() => {
+        // 止めた・別の所を押した
+        if (gen !== speakGenRef.current) return false
+        if (from.steps.length > 0) {
+          const shown = showMarked(from.steps.map((st) => st.text).join(''))
+          if (!voice) {
+            voice = saySteps(performance.now(), readOn)
+            gen = detailGen = speakGenRef.current
+            setMarker(null)
+            setSelection(null)
+            showText(shown)
+          } else {
+            // 読んでいる途中なので、欄を頭に戻さずに書き足す
+            heardTextRef.current = shown
+            setText(shown)
+          }
+          setFigure(partOf(from, 'detail'))
+          if (from.state === 'writing') voice.update(from.steps)
+          else voice.end(from.steps)
+        }
+        if (from.state === 'writing') return true
+        if (from.state === 'failed') {
+          if (voice) report(from.problem)
+          else {
+            setProblem(from.problem)
+            sayParts([{ text: from.problem, box: null }], undefined, readOn)
+          }
+        } else if (!voice) none()
+        return false
       })
     }
     /** ひとことは読めたのに、くわしい説明の途中で失敗したとき */
     const detailFailed = (failed: string) => {
       explainingRef.current = null
-      detailReady({ figure: null, failed })
+      setFigure((f) => (f?.partial ? null : f))
+      live.fail(failed)
       if (!waiting) report(failed)
     }
     /**
      * ひとことを読み終えたら。ページを通して読んでいて「図はくわしく読む」なら、くわしい説明を読んでから次へ進む
-     * （くわしい説明はひとことと同じ1回の問い合わせで届くので、AI への問い合わせは増えない）
+     * （くわしい説明はひとことと一緒に頼んであるので、AI への問い合わせは増えない）
      */
     const afterSummary = () => {
       if (!autoReadRef.current || !autoDetailRef.current) {
@@ -1022,6 +1103,7 @@ export default function App() {
     const showSummary = (ex: ExplainSummary) => {
       if (controller.signal.aborted || spoken || nothing(ex)) return
       spoken = true
+      told = ex
       setMarker(null)
       setSelection(null)
       setHighlights(ex.bbox ? [ex.bbox] : [])
@@ -1052,8 +1134,21 @@ export default function App() {
     if (hit) saved = true
     // 先読みで頼んである説明があれば、それを使う。ひとことが届いたらすぐ読み始め、くわしい説明は届くのを待つ
     const pending = !hit && target.type === 'rect' ? pendingExplanationsRef.current.get(figureKey(id, pageNum, target)) : undefined
+    /** くわしい説明の最初の文が届いたら、「くわしく」を押せるようにする */
+    const showButton = (from: LiveSteps, ready: Promise<ExplainSummary>) => {
+      void ready.then(() =>
+        from.watch(() => {
+          if (controller.signal.aborted || from !== live || !spoken) return false
+          if (from.steps.length === 0) return from.state === 'writing'
+          if (detailGen !== speakGenRef.current) setFigure(partOf(from, 'summary'))
+          return false
+        }),
+      ).catch(() => undefined)
+    }
     if (pending) {
+      live = pending.live
       void pending.summary.then(showSummary)
+      showButton(live, pending.summary)
       ex = await pending.full.catch(() => undefined)
       if (controller.signal.aborted) return
       if (!ex && spoken) {
@@ -1063,10 +1158,24 @@ export default function App() {
     }
     // 先読みが失敗していて、まだ何も読んでいなければ、ここで頼み直す
     if (!ex) {
+      live = new LiveSteps()
+      const mine = live
       const images = target.type === 'point' ? await captureAround(p, target.x, target.y) : await captureRegion(p, target)
+      let summaryReady: (s: ExplainSummary) => void = () => undefined
+      showButton(mine, new Promise<ExplainSummary>((resolve) => (summaryReady = resolve)))
+      const onSummary = (sum: ExplainSummary) => {
+        showSummary(sum)
+        summaryReady(sum)
+      }
       try {
-        ex = await explainAt(images, target, controller.signal, showSummary, textOf((await contentNow(p, pageNum)).items))
+        const pageText = textOf((await contentNow(p, pageNum)).items)
+        ex = await explainAt(images, target, controller.signal, onSummary, pageText, (step) => mine.add(step))
       } catch (err) {
+        if (controller.signal.aborted) {
+          // 止めたので、書きかけの説明はもう届かない
+          setFigure((f) => (f?.partial ? null : f))
+          mine.fail('')
+        }
         if (!spoken || controller.signal.aborted) throw err
         detailFailed(messageOf(err, '図の説明を作れませんでした。'))
         return
@@ -1076,18 +1185,16 @@ export default function App() {
     }
     if (nothing(ex) && target.type === 'rect') {
       explainingRef.current = null
-      detailReady({ figure: null })
+      live.finish([])
       await readByAI(p, 0, 0, controller, startedAt, { boxes: [target], prefix: opts.prefix })
       return
     }
     showSummary(ex)
-    const f: Figure | null =
-      ex.steps.length > 0
-        ? { pageNumber: pageNum, box: ex.bbox, summary: ex.summary, steps: ex.steps, showing: 'summary' }
-        : null
-    setFigure(f)
+    live.finish(ex.steps)
+    // もう読み始めていれば、そのまま（止めていたら、もう一度「くわしく」を押せるように）
+    const showing = detailGen === speakGenRef.current ? 'detail' : 'summary'
+    setFigure(ex.steps.length > 0 ? { pageNumber: pageNum, box: ex.bbox, summary: ex.summary, steps: ex.steps, showing } : null)
     explainingRef.current = null
-    detailReady({ figure: f })
   }
 
   /** ページの読むものの並び。図の範囲と式の書き起こしは、もう分かっている分だけを使う（待たせない） */
@@ -1147,6 +1254,11 @@ export default function App() {
     if (!figure) return
     unlockSpeech()
     dropSteps()
+    // まだ書いている途中なら、届いた文から読む
+    if (figure.partial && explainingRef.current) {
+      explainingRef.current.waitForDetail()
+      return
+    }
     silence()
     showDetail(figure)
   }
@@ -1236,7 +1348,7 @@ export default function App() {
         return
       }
       // 式の中の、字のない所（分数の線・行列のかっこ・画像で貼られた式）を押したときは、その式を読む
-      const formulas = (await contentNow(page, pageNumber)).items.flatMap((it) => (it.type === 'text' && it.formula && inside(it.box, x, y) ? [it] : []))
+      const formulas = (await contentNow(page, pageNumber)).items.flatMap((it) => (it.type === 'text' && it.formula && inside(it.box, x, y) && nearLine(it, x, y) ? [it] : []))
       if (controller.signal.aborted) return
       if (formulas.length > 0) {
         const size = (b: Box) => (b.right - b.left) * (b.bottom - b.top)
@@ -1515,10 +1627,12 @@ export default function App() {
       if (pending.has(key) || failedExplanationsRef.current.has(key) || findSaved(saved, target)) continue
       let summaryReady: (s: ExplainSummary) => void = () => undefined
       const summary = new Promise<ExplainSummary>((resolve) => (summaryReady = resolve))
+      const live = new LiveSteps()
       const full = captureRegion(p, item.box)
-        .then((images) => explainAt(images, target, new AbortController().signal, summaryReady, textOf(items)))
+        .then((images) => explainAt(images, target, new AbortController().signal, summaryReady, textOf(items), (step) => live.add(step)))
         .then((ex) => {
           summaryReady(ex)
+          live.finish(ex.steps)
           if (id && ex.steps.length > 0) void rememberExplanation(id, n, ex)
           return ex
         })
@@ -1526,8 +1640,9 @@ export default function App() {
       full.catch(() => {
         pending.delete(key)
         failedExplanationsRef.current.add(key)
+        live.fail('図のくわしい説明を作れませんでした。')
       })
-      pending.set(key, { summary, full })
+      pending.set(key, { summary, full, live })
     }
   }
 
