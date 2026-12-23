@@ -19,6 +19,7 @@ const memory = new WeakMap<PDFPageProxy, Promise<PageInfo>>()
 /** 待っても返事が来なかったページ。▼ を押すたびに待たせないよう、答えが届くまでは待たずに読む */
 const tooSlow = new WeakSet<PDFPageProxy>()
 const NOTHING: PageInfo = { figures: [], kinds: [], summary: '' }
+const isEmpty = (info: PageInfo) => info.figures.length === 0 && !info.summary
 
 export function pageFigures(page: PDFPageProxy, docId: string | null, pageNumber: number): Promise<PageInfo> {
   let p = memory.get(page)
@@ -35,9 +36,10 @@ export function pageFigures(page: PDFPageProxy, docId: string | null, pageNumber
 
 async function load(page: PDFPageProxy, docId: string | null, pageNumber: number): Promise<PageInfo> {
   const saved = docId ? await savedFigures(docId, pageNumber) : null
-  if (saved) return saved
+  if (saved && !isEmpty(saved)) return saved
   const info = await findFigures(await capturePage(page))
-  if (docId) void rememberFigures(docId, pageNumber, info)
+  // AI が断ったときの空の答えは覚えない（次に開いたときに聞き直す）
+  if (docId && !isEmpty(info)) void rememberFigures(docId, pageNumber, info)
   return info
 }
 
@@ -49,8 +51,9 @@ export async function pageFiguresIfKnown(
 ): Promise<PageInfo | undefined> {
   if (memory.has(page)) return pageFiguresIfReady(page, docId, pageNumber, 0)
   const saved = docId ? await savedFigures(docId, pageNumber) : null
-  if (saved) memory.set(page, Promise.resolve(saved))
-  return saved ?? undefined
+  if (!saved || isEmpty(saved)) return undefined
+  memory.set(page, Promise.resolve(saved))
+  return saved
 }
 
 /** 図の範囲を、待てる時間だけ待つ。端末に覚えてあればすぐ返り、AI に聞いている途中なら undefined */

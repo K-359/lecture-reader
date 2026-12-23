@@ -2,7 +2,10 @@
   display: grid;
   /* 上の操作バー・PDF・読み取り欄・下の帯。下の帯は全画面のときも同じ場所に出す */
   /* 画面が小さいとき（画面分割や、表示の拡大）は、PDF が見えなくならないよう、上の操作バーを縮めて中をスクロールさせる */
-  grid-template-rows: minmax(84px, auto) minmax(min(22dvh, 200px), 1fr) auto auto;
+  /* 一番上は、ログインが切れたときの案内（ふだんは高さ 0） */
+  grid-template-rows:
+    [login] auto [toolbar] minmax(84px, auto) [viewer] minmax(min(22dvh, 200px), 1fr)
+    [reader] auto [bar] auto;
   /* 中身が広くても、画面の横幅より広げない */
   grid-template-columns: minmax(0, 1fr);
   height: 100dvh;
@@ -10,7 +13,29 @@
 
 /* 上の操作バーと下の読み取り欄を隠したとき。PDF だけを画面いっぱいに出す */
 .app.chrome-hidden {
-  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-rows: [login] auto [viewer] minmax(0, 1fr) [bar] auto;
+}
+
+.login-banner {
+  grid-row: login;
+}
+
+.toolbar {
+  grid-row: toolbar;
+}
+
+.viewer,
+.floating-status {
+  grid-row: viewer;
+  grid-column: 1;
+}
+
+.reader {
+  grid-row: reader;
+}
+
+.edge-bar {
+  grid-row: bar;
 }
 
 .hide-chrome {
@@ -89,7 +114,8 @@
 }
 
 .edge-bar .page-count {
-  min-width: 3.6em;
+  /* 「/」とその左右に 0.7em */
+  min-width: max(3.6em, calc(var(--page-digits, 2) * 2ch + 0.7em));
 }
 
 .edge-menu {
@@ -101,16 +127,13 @@
   min-width: calc(4.5em + 2 * var(--btn-pad));
 }
 
+/* PDF の上の真ん中に重ねる（ログイン切れの案内が出ているときは、その下になる） */
 .floating-status {
-  position: fixed;
-  top: 12px;
-  left: 50%;
   z-index: 10;
-  transform: translateX(-50%);
+  align-self: start;
+  justify-self: center;
+  margin: 12px;
   pointer-events: none;
-  /* left: 50% のままだと幅が画面の半分に縮んで折り返すので、中身の幅に合わせる */
-  width: max-content;
-  max-width: calc(100vw - 24px);
 }
 
 .floating-status .badge {
@@ -187,6 +210,12 @@
 /* 声で質問。「質問」「● 送る」「考え中」と文字が変わっても、幅が変わってほかのボタンがずれないようにする */
 .edge-bar .btn.ask {
   min-width: calc(3.6em + 2 * var(--btn-pad));
+}
+
+/* 答えを考えている間は押せないが、「考え中」の文字は読めるように薄くしない */
+.btn.ask.thinking:disabled {
+  opacity: 1;
+  border-style: dashed;
 }
 
 /* 録音中は、録音していると遠くからでも分かるよう、赤で塗る */
@@ -556,25 +585,17 @@
   color: var(--accent);
 }
 
-/* ログインが切れたときの案内。画面の一番上に、どの表示でも出す */
+/* ログインが切れたときの案内。画面の一番上に、どの表示でも出す。
+   ほかのボタンに重ならないよう、場所を取って、その下に操作バーや PDF を並べる */
 .login-banner {
-  position: fixed;
-  top: 12px;
-  left: 50%;
-  z-index: 20;
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 16px;
-  padding: 12px 16px 12px 24px;
+  padding: 8px 16px;
   font-weight: 700;
   color: #000;
   background: var(--danger);
-  border-radius: 16px;
-  box-shadow: 0 0 0 4px #000;
-  transform: translateX(-50%);
-  /* left: 50% のままだと幅が画面の半分に縮んで折り返すので、中身の幅に合わせる */
-  width: max-content;
-  max-width: calc(100vw - 24px);
 }
 
 .login-banner .btn {

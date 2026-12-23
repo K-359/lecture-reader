@@ -12,7 +12,7 @@ import {
 } from './lib/api'
 import { pageReadings, pageReadingsIfReady } from './lib/pageReadings'
 import { startRecording, toWav16k, transcribe, type Recording } from './lib/voiceInput'
-import { LOGIN_REQUIRED_EVENT, messageOf } from './lib/apiFetch'
+import { LOGIN_OK_EVENT, LOGIN_REQUIRED_EVENT, messageOf } from './lib/apiFetch'
 import { captureAround, capturePage, captureRegion } from './lib/capture'
 import {
   fileIdOf,
@@ -25,7 +25,7 @@ import {
   type RecentFile,
   type SavedExplanation,
 } from './lib/library'
-import { getPage, isCancelled, openPdf, pageAspect, paintPage, type PDFDocumentProxy, type PDFPageProxy } from './lib/pdf'
+import { getPage, isCancelled, openPdf, pageAspect, paintPage, releaseCanvas, type PDFDocumentProxy, type PDFPageProxy } from './lib/pdf'
 import {
   ENGINE_NAMES,
   fetchAzureVoices,
@@ -120,6 +120,8 @@ const dragThreshold = (pointerType: string) => (pointerType === 'mouse' ? DRAG_T
 function inside(b: Box, x: number, y: number) {
   return x >= b.left && x <= b.right && y >= b.top && y <= b.bottom
 }
+
+const brokenMessage = (n: number) => `${n}ページ目は、壊れていて開けません。ほかのページへ進んでください。`
 
 /** 読むもののないページで覚えておく場所 */
 const NOWHERE: Box = { left: 0, top: 0, right: 0, bottom: 0 }
@@ -332,6 +334,10 @@ export default function App() {
   const [fileName, setFileName] = useState('')
   const [pageNumber, setPageNumber] = useState(1)
   const [page, setPage] = useState<PDFPageProxy | null>(null)
+  /** 壊れていて開けなかったページの番号 */
+  const [brokenPage, setBrokenPage] = useState<number | null>(null)
+  /** 最後に開けたページの縦横比（高さ / 幅）。開けないページでも、画面の並びが変わらないようにする */
+  const [shownAspect, setShownAspect] = useState<number | null>(null)
   const [zoom, setZoom] = useState(1)
   const [rate, setRate] = useState(() => loadNumber('rate', 1))
   /** 読む所へ寄る（次の行へ動く）のにかける秒数と、引きに戻るのにかける秒数 */
@@ -387,10 +393,12 @@ export default function App() {
   const [barLayout, setBarLayout] = useState(0)
   const { rows: barRows, compact: barCompact } = BAR_LAYOUTS[barLayout]
   const edgeBarRef = useRef<HTMLDivElement>(null)
+  const menuButtonRef = useRef<HTMLButtonElement>(null)
   /** 読んでいる場所へ少し拡大して寄る。動きが苦手な設定（視差効果を減らす）の人は、既定で切る */
   const [autoZoom, setAutoZoom] = useState(() => {
-    const saved = localStorage.getItem('autoZoom')
-    return saved === null ? !prefersReducedMotion() : saved === 'on'
+    // 前に使ったあとで「視差効果を減らす」をオンにしていたら切る（そのあと自分でオンにすれば、オンのままにする）
+    if (prefersReducedMotion() && localStorage.getItem('reducedMotion') !== 'on') return false
+    return localStorage.getItem('autoZoom') !== 'off'
   })
   const [camera, setCamera] = useState<Camera>(CAMERA_HOME)
   /** 今のカメラの動きにかける秒数（寄るときと戻るときで違う） */
@@ -426,9 +434,12 @@ export default function App() {
   const pendingScrollRef = useRef<{ left: number; top: number } | null>(null)
   /**
    * 拡大しているとき、画面の真ん中に見えている、ページの中の位置（0〜1）。メニューの出し入れや画面の回転で
-   * 表示領域の大きさが変わっても、同じ所を見せ続けるために覚える。size は測ったときの表示領域の大きさ
+   * 表示領域の大きさが変わっても、同じ所を見せ続けるために覚える。size は測ったときの表示領域の大きさ。
+   * atLeft・atTop: 端から見ていた（真ん中ではなく、端を見せ続ける）
    */
-  const centerRef = useRef<{ x: number; y: number; size: string } | null>(null)
+  const centerRef = useRef<{ x: number; y: number; atLeft: boolean; atTop: boolean; size: string } | null>(null)
+  /** 別の PDF を開いた。最初のページが出たら、拡大したままでも左上から見せる */
+  const fromTopRef = useRef(false)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const abortRef = useRef<AbortController | null>(null)
@@ -617,6 +628,7 @@ export default function App() {
       askHistoryRef.current = { pageNumber: 0, turns: [] }
       heardTextRef.current = ''
       centerRef.current = null
+      fromTopRef.current = true
       setDoc((prev) => {
         void prev?.loadingTask.destroy()
         return next
@@ -651,11 +663,16 @@ export default function App() {
     if (docId) void rememberPage(docId, pageNumber)
   }, [docId, pageNumber])
 
-  // 公開版でログインが切れたら、ログインし直すよう大きく出す
+  // 公開版でログインが切れたら、ログインし直すよう大きく出す。そのあと通信ができたら、一時的な失敗だったので消す
   useEffect(() => {
     const onExpired = () => setLoginExpired(true)
+    const onOk = () => setLoginExpired(false)
     window.addEventListener(LOGIN_REQUIRED_EVENT, onExpired)
-    return () => window.removeEventListener(LOGIN_REQUIRED_EVENT, onExpired)
+    window.addEventListener(LOGIN_OK_EVENT, onOk)
+    return () => {
+      window.removeEventListener(LOGIN_REQUIRED_EVENT, onExpired)
+      window.removeEventListener(LOGIN_OK_EVENT, onOk)
+    }
   }, [])
 
   const openRecent = async (f: RecentFile) => {
@@ -686,6 +703,16 @@ export default function App() {
       // 長押しでページを送っている間は、通り過ぎるページの文字を読み込まない（描くのが遅くなる）。止まったページで読み込む
       if (!flipping) prefetchText(p)
       setPage(p)
+      setShownAspect(pageAspect(p))
+      setBrokenPage(null)
+    }, () => {
+      // 長押しで通り過ぎるだけのページでは何も言わない。止まったら、もう一度ここへ来る
+      if (!alive || flipping) return
+      req.shown = seq
+      // 前のページの絵と文字を残さない（見えている絵と、読む中身が食い違わないように）
+      setPage(null)
+      setBrokenPage(pageNumber)
+      reportRef.current(brokenMessage(pageNumber))
     })
     return () => {
       alive = false
@@ -693,11 +720,11 @@ export default function App() {
   }, [doc, pageNumber, flipping])
 
   // ページを描く。100% のときはページ全体が表示領域にちょうど収まる大きさ。画素数は画面の解像度に合わせる
-  const aspect = page ? pageAspect(page) : 1.414
+  const aspect = shownAspect ?? 1.414
   // 全画面のときの余りで帯の高さを決める。メニューを開いたときも同じ高さにして、ボタンの位置と大きさを変えない。
   // 段を増やしたときは、余りを段の数で分ける（1段ぶんの高さを返す）
   const spare = windowSize.height - windowSize.width * aspect
-  const edgeBarHeight = page
+  const edgeBarHeight = shownAspect
     ? Math.round(Math.min(EDGE_BAR_MAX, Math.max(EDGE_BAR_MIN, spare / barRows)))
     : EDGE_BAR_MIN
   const fitWidth = Math.min(viewerSize.width, viewerSize.height / aspect)
@@ -742,6 +769,7 @@ export default function App() {
     : 1
   useEffect(() => {
     const canvas = canvasRef.current
+    if (!page && canvas) releaseCanvas(canvas)
     if (!page || !canvas || viewerWidth === 0) return
     const flip = flipPaintRef.current
     if (flipping) {
@@ -899,6 +927,13 @@ export default function App() {
   const announce = (message: string) => {
     setText(message)
     say(message)
+  }
+
+  /** 壊れたページを押したとき。もう一度、開けないことを伝える */
+  const sayBroken = () => {
+    unlockSpeech()
+    stop()
+    report(brokenMessage(pageNumber))
   }
 
   /** 読み上げる文を下の欄に出す（長い文を送って見ていても、新しい文は頭から見せる） */
@@ -1117,7 +1152,10 @@ export default function App() {
   }
 
   const onPageClick = async (e: MouseEvent<HTMLCanvasElement>) => {
-    if (!page) return
+    if (!page) {
+      if (brokenPage === pageNumber) sayBroken()
+      return
+    }
     if (suppressClickRef.current) {
       suppressClickRef.current = false
       return
@@ -1205,11 +1243,18 @@ export default function App() {
     if (e.pointerType !== 'mouse' && !pageFits) return
     const start = pointIn(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY)
     dragRef.current = { id: e.pointerId, x0: e.clientX, y0: e.clientY, start, active: false }
+    // ページの縁で押して外へ動かしたときも、動きと離したことが届くようにする（指は、もともと届く）
+    if (e.pointerType === 'mouse') e.currentTarget.setPointerCapture(e.pointerId)
   }
 
   const onPointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
     const d = dragRef.current
     if (!d || d.id !== e.pointerId) return
+    // 離したことが届いていなかった（ほかのアプリに切り替えたときなど）。枠がマウスに付いてこないようにやめる
+    if (e.buttons === 0) {
+      onPointerCancel()
+      return
+    }
     if (!d.active) {
       if (Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < dragThreshold(e.pointerType)) return
       d.active = true
@@ -1225,10 +1270,11 @@ export default function App() {
     dragRef.current = null
     if (!page || !d || d.id !== e.pointerId) return
     const slipped = Math.hypot(e.clientX - d.x0, e.clientY - d.y0)
-    // 動かしていなければ、このあとに届く click で読む
-    if (!d.active && slipped < DRAG_THRESHOLD) return
-    suppressClickRef.current = true
     const rect = e.currentTarget.getBoundingClientRect()
+    // 動かしていなければ、このあとに届く click で読む（ページの外で離したときは click が届かないので、ここで読む）
+    const outside = e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom
+    if (!d.active && slipped < DRAG_THRESHOLD && !outside) return
+    suppressClickRef.current = true
     const box = boxFrom(d.start, pointIn(rect, e.clientX, e.clientY))
     // 押した指が少しすべっただけのときと、囲んだ範囲が細すぎるとき（まっすぐなぞったなど）は、触れた所を読む
     // （指がすべると click が届かないことがあるので、ここで読む）
@@ -1269,7 +1315,11 @@ export default function App() {
       void sendQuestion()
       return
     }
-    if (asking === 'thinking' || !page) return
+    if (asking === 'thinking') return
+    if (!page) {
+      if (brokenPage === pageNumber) sayBroken()
+      return
+    }
     stop()
     unlockSpeech()
     const gen = ++micGenRef.current
@@ -1508,18 +1558,20 @@ export default function App() {
     const cur = cursorRef.current
     if (samePage && (!cur || cur.pageNumber !== pageNumberRef.current)) return
     let n = cur?.pageNumber ?? pageNumberRef.current
-    let p = await getPage(doc, n)
-    let got = await itemsOf(p, n, Boolean(cur), alive)
-    if (!got) return
+    // 壊れていて開けないページは null。読むもののないページと同じように、もう一度押されたら次（前）へ進む
+    let p = await getPage(doc, n).catch(() => null)
+    let got = p ? await itemsOf(p, n, Boolean(cur), alive) : { items: [], tables: [] }
+    if (!got || !alive()) return
     let items = got.items
     // 読むものがないページ（白紙や写真だけ）。まずそう言い、もう一度押されたら次（前）のページへ進む
     if (items.length === 0 && !cur) {
       cursorRef.current = { pageNumber: n, box: NOWHERE }
-      sayNothingToRead(dir)
+      if (p) sayNothingToRead(dir)
+      else sayBroken()
       return
     }
     // 表の上で ▼ を押したら、表の中へ入る。行がまだ分かっていなければ、分かるのを待つ（たいてい先読みで分かっている）
-    if (cur && dir === 1 && !samePage) {
+    if (p && cur && dir === 1 && !samePage) {
       const at = locate(items, cur.box)
       const here = items[at]
       if (here?.type === 'figure' && got.tables.includes(here.box) && items[at + 1]?.type !== 'row') {
@@ -1547,9 +1599,9 @@ export default function App() {
         announce(dir === 1 ? '最後のページの終わりです。' : '最初のページの始めです。')
         return
       }
-      p = await getPage(doc, n)
-      got = await itemsOf(p, n, false, alive)
-      if (!got) return
+      p = await getPage(doc, n).catch(() => null)
+      got = p ? await itemsOf(p, n, false, alive) : { items: [], tables: [] }
+      if (!got || !alive()) return
       items = got.items
       turned = true
       if (items.length === 0) {
@@ -1557,11 +1609,22 @@ export default function App() {
         setSelection(null)
         setHighlights([])
         setPageNumber(n)
+        if (!p) {
+          // 開けないことは、ページを切り替えるところで伝える（上の setPage(null)）
+          silence()
+          setStatus({ kind: 'idle' })
+          setMarker(null)
+          setFigure(null)
+          setResult(null)
+          setText('')
+          return
+        }
         sayNothingToRead(dir, `${n}ページ目です。`)
         return
       }
       index = dir === 1 ? 0 : items.length - 1
     }
+    if (!p) return // 読むものがあれば、ページは開けている
     cursorRef.current = { pageNumber: n, box: anchorOf(items[index]) }
     heardTextRef.current = ''
     void prefetchExplanations(p, n).catch(() => undefined)
@@ -1640,6 +1703,19 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('autoZoom', autoZoom ? 'on' : 'off')
   }, [autoZoom])
+
+  // 使っている間に「視差効果を減らす」をオンにしたら、寄る動きを切る。オフに戻しても、勝手には動かさない（ボタンでオンにできる）
+  useEffect(() => {
+    const query = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const remember = () => localStorage.setItem('reducedMotion', query.matches ? 'on' : 'off')
+    const onChange = () => {
+      remember()
+      if (query.matches) setAutoZoom(false)
+    }
+    remember()
+    query.addEventListener('change', onChange)
+    return () => query.removeEventListener('change', onChange)
+  }, [])
 
   // ---------- ピンチで拡大・縮小する ----------
   // iPad は2本指、Mac はトラックパッド（Safari はジェスチャー、Chrome などは Ctrl+ホイールとして届く）。
@@ -1896,6 +1972,8 @@ export default function App() {
     centerRef.current = {
       x: keepX ? old.x : (v.left + v.width / 2 - r.left) / r.width,
       y: keepY ? old.y : (v.top + v.height / 2 - r.top) / r.height,
+      atLeft: keepX ? old.atLeft : viewer.scrollLeft < 1,
+      atTop: keepY ? old.atTop : viewer.scrollTop < 1,
       size: `${v.width}x${v.height}`,
     }
   }, [])
@@ -1930,11 +2008,24 @@ export default function App() {
       // 表示領域の大きさが変わった。見ていた所が真ん中に来るように戻す
       const v = viewer.getBoundingClientRect()
       autoScrollUntilRef.current = performance.now() + 200
-      viewer.scrollLeft += r.left + center.x * r.width - (v.left + v.width / 2)
-      viewer.scrollTop += r.top + center.y * r.height - (v.top + v.height / 2)
+      if (center.atLeft) viewer.scrollLeft = 0
+      else viewer.scrollLeft += r.left + center.x * r.width - (v.left + v.width / 2)
+      if (center.atTop) viewer.scrollTop = 0
+      else viewer.scrollTop += r.top + center.y * r.height - (v.top + v.height / 2)
     }
     rememberCenter()
   }, [zoom, cssWidth, cssHeight, viewerSize, rememberCenter])
+
+  // 別の PDF の最初のページが出た。前の PDF で見ていた所ではなく、左上から見せる（上の「見ていた所へ戻す」より後に動かす）
+  useLayoutEffect(() => {
+    if (!fromTopRef.current) return
+    fromTopRef.current = false
+    followStopRef.current?.()
+    autoScrollUntilRef.current = performance.now() + 200
+    viewerRef.current?.scrollTo(0, 0)
+    centerRef.current = null
+    rememberCenter()
+  }, [page, brokenPage, rememberCenter])
 
   // 自分で拡大しているときは、読んでいる所が画面の縁の近くや外へ出たら、そこが真ん中に来るまでスクロールする。
   // 見えている間は動かさない（行ごとに少しずつ動くと酔いやすいため）。動きの速さは「寄る」の秒数に合わせる。
@@ -2061,8 +2152,13 @@ export default function App() {
       if (e.target instanceof HTMLSelectElement) return
       if (e.key === ' ' && !e.repeat) {
         e.preventDefault()
-        // ボタンにフォーカスがあると、スペースでそのボタンも押されてしまうので外す
-        if (e.target instanceof HTMLElement) e.target.blur()
+        // ボタンにフォーカスがあると、スペースでそのボタンも押されてしまうので外す。
+        // 上のメニューの中にあったときは、いっしょに消えるので、残る「メニュー」のボタンへ移す
+        if (e.target instanceof HTMLElement) {
+          const inToolbar = e.target.closest('.toolbar')
+          e.target.blur()
+          if (inToolbar) menuButtonRef.current?.focus({ preventScroll: true })
+        }
         setChromeHidden((h) => !h)
         return
       }
@@ -2078,6 +2174,15 @@ export default function App() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [goTo, pageNumber, stop])
+
+  /**
+   * メニューを隠す。中のボタンや「隠す」にフォーカスがあったら、いっしょに消えて画面の先頭へ戻ってしまうので、
+   * 残るボタン（「メニュー」）へ移す
+   */
+  const hideChrome = () => {
+    setChromeHidden(true)
+    if (document.activeElement?.closest('.toolbar')) menuButtonRef.current?.focus({ preventScroll: true })
+  }
 
   /** 止められるものがあるか（読み取り・読み上げ・録音） */
   const busy = status.kind === 'reading' || status.kind === 'speaking' || asking === 'recording'
@@ -2102,7 +2207,7 @@ export default function App() {
 
   /** 下の帯の右端。全画面とメニューを開いたときで、同じ場所・同じ大きさのまま文字だけ変わる */
   const menuButton = (
-    <button type="button" className="btn menu-toggle" aria-expanded={!chromeHidden} onClick={() => setChromeHidden((h) => !h)}>
+    <button ref={menuButtonRef} type="button" className="btn menu-toggle" aria-expanded={!chromeHidden} onClick={() => setChromeHidden((h) => !h)}>
       {chromeHidden ? 'メニュー' : '閉じる'}
     </button>
   )
@@ -2302,7 +2407,7 @@ export default function App() {
             )}
           </div>
 
-          <button type="button" className="btn hide-chrome" onClick={() => setChromeHidden(true)}>
+          <button type="button" className="btn hide-chrome" onClick={hideChrome}>
             隠す（スペース）
           </button>
         </header>
@@ -2488,10 +2593,10 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className={`btn ask ${asking === 'recording' ? 'recording' : ''}`}
+                className={`btn ask ${asking === 'idle' ? '' : asking}`}
                 onClick={() => void onAskButton()}
                 disabled={asking === 'thinking'}
-                aria-label={asking === 'recording' ? '質問を送る' : '声で質問する'}
+                aria-label={asking === 'recording' ? '質問を送る' : asking === 'thinking' ? '答えを考え中' : '声で質問する'}
               >
                 {asking === 'recording' ? '● 送る' : asking === 'thinking' ? '考え中' : '質問'}
               </button>
@@ -2500,7 +2605,8 @@ export default function App() {
               <button type="button" className="btn page-step" aria-label="前のページ" {...hold(pageStepper(-1))} disabled={pageNumber <= 1}>
                 ◀
               </button>
-              <span className="page-count" aria-live="polite">
+              {/* ページ番号のけたが増えても、◀ の場所が変わらないよう、一番長いとき（100/100 など）の幅を取っておく */}
+              <span className="page-count" aria-live="polite" style={{ '--page-digits': String(numPages).length } as CSSProperties}>
                 {pageNumber}/{numPages}
               </span>
               <button type="button" className="btn page-step" aria-label="次のページ" {...hold(pageStepper(1))} disabled={pageNumber >= numPages}>

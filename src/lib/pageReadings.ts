@@ -29,7 +29,8 @@ export function pageReadings(page: PDFPageProxy, docId: string | null, pageNumbe
 
 async function load(page: PDFPageProxy, docId: string | null, pageNumber: number): Promise<LineReading[]> {
   const saved = docId ? await savedReadings(docId, pageNumber) : null
-  if (saved) return saved
+  // 空のときは、直す行がなかったか、AI が断ったか。直す行があれば聞き直す
+  if (saved?.length) return saved
   // 同じ行は1回だけ聞く
   const blocks = await textBlocks(page).catch(() => [])
   const seen = new Set<string>()
@@ -41,7 +42,7 @@ async function load(page: PDFPageProxy, docId: string | null, pageNumber: number
     }),
   )
   const readings = lines.length ? await findReadings(await capturePage(page), lines) : []
-  if (docId) void rememberReadings(docId, pageNumber, readings)
+  if (docId && readings.length) void rememberReadings(docId, pageNumber, readings)
   return readings
 }
 

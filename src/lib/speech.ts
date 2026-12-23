@@ -6,6 +6,7 @@
  * - azure: API サーバー経由の Azure AI Speech。日本語が自然で、合成も速い（1文 0.3 秒ほど）
  */
 import { apiFetch, messageOf } from './apiFetch'
+import { toSpeakable } from './speechText'
 
 export type VoiceEngine = 'browser' | 'voicevox' | 'aivis' | 'azure'
 
@@ -264,7 +265,8 @@ export function speakStream(opts: SpeakOptions): SpeechStream {
     const ready = text.slice(0, cut)
     const parts = splitText(ready, voicevox, true)
     const starts = startsOf(ready, parts)
-    feed.parts.push(...parts.slice(feed.parts.length))
+    // 答えに「→」や「×」などの記号が残っていたら、読み方に直す（文ごとに直すので、続きが届いても前の文は変わらない）
+    feed.parts.push(...parts.slice(feed.parts.length).map((part) => toSpeakable(part) || part))
     feed.starts.push(...starts.slice(feed.starts.length))
     feed.closed = closed
     feed.onGrow?.()

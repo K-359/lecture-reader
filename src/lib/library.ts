@@ -21,6 +21,21 @@ type FileRecord = RecentFile & { data: Blob }
 export type SavedExplanation = Explanation & { picked?: boolean }
 type ExplanationRecord = { key: string; items: SavedExplanation[] }
 
+/** 最後に見ていたページは、保存の容量がいっぱいで PDF を覚えられないときのために、別の場所（localStorage）にも覚える */
+const PAGES_KEY = 'lastPages'
+const MAX_PAGES = 50
+
+function lastPages(): [id: string, page: number][] {
+  try {
+    const list: unknown = JSON.parse(localStorage.getItem(PAGES_KEY) ?? '[]')
+    return Array.isArray(list) ? (list as [string, number][]).filter((e) => Array.isArray(e) && Number.isInteger(e[1]) && e[1] > 0) : []
+  } catch {
+    return []
+  }
+}
+
+const lastPageOf = (id: string) => lastPages().find(([key]) => key === id)?.[1]
+
 let dbPromise: Promise<IDBDatabase> | null = null
 
 function db(): Promise<IDBDatabase> {
@@ -78,10 +93,11 @@ export async function fileIdOf(data: ArrayBuffer): Promise<string> {
 
 /** 開いた PDF を覚える。すでに覚えていれば、最後に見ていたページを返す */
 export async function rememberFile(id: string, name: string, data: Blob): Promise<number> {
+  let page = lastPageOf(id) ?? 1
   try {
     const files = await store('files', 'readwrite')
     const old = (await done(files.get(id))) as FileRecord | undefined
-    const page = old?.page ?? 1
+    page = lastPageOf(id) ?? old?.page ?? 1
     await done(files.put({ id, name, data, page, openedAt: Date.now() } satisfies FileRecord))
     // 多すぎたら古いものから消す（その PDF の図の説明も消す）
     const all = ((await done((await store('files', 'readonly')).getAll())) as FileRecord[]).sort(
@@ -92,8 +108,9 @@ export async function rememberFile(id: string, name: string, data: Blob): Promis
     void navigator.storage?.persist?.()
     return page
   } catch (e) {
+    // 容量がいっぱいで覚えられなくても、前に見ていたページは返す
     console.warn('PDF を端末に覚えられませんでした', e)
-    return 1
+    return page
   }
 }
 
@@ -112,7 +129,9 @@ export async function forgetFile(id: string): Promise<void> {
 export async function recentFiles(): Promise<RecentFile[]> {
   try {
     const all = (await done((await store('files', 'readonly')).getAll())) as FileRecord[]
-    return all.sort((a, b) => b.openedAt - a.openedAt).map(({ id, name, page, openedAt }) => ({ id, name, page, openedAt }))
+    return all
+      .sort((a, b) => b.openedAt - a.openedAt)
+      .map(({ id, name, page, openedAt }) => ({ id, name, page: lastPageOf(id) ?? page, openedAt }))
   } catch {
     return []
   }
@@ -129,6 +148,12 @@ export async function loadFile(id: string): Promise<File | null> {
 
 /** 最後に見ていたページを覚える */
 export async function rememberPage(id: string, page: number): Promise<void> {
+  try {
+    const others = lastPages().filter(([key]) => key !== id)
+    localStorage.setItem(PAGES_KEY, JSON.stringify([[id, page], ...others].slice(0, MAX_PAGES)))
+  } catch {
+    // 覚えられなくても読むのには困らない
+  }
   try {
     const files = await store('files', 'readwrite')
     const rec = (await done(files.get(id))) as FileRecord | undefined

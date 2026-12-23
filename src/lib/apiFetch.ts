@@ -5,10 +5,12 @@
  */
 
 export const LOGIN_REQUIRED_EVENT = 'lecture-reader:login-required'
+/** API が使えた（ログインできている） */
+export const LOGIN_OK_EVENT = 'lecture-reader:login-ok'
 
 export class LoginRequiredError extends Error {
   constructor() {
-    super('ログインの期限が切れました。「ログインし直す」を押してください。')
+    super('ログインの期限が切れたようです。もう一度試して、だめなら「ログインし直す」を押してください。')
   }
 }
 
@@ -40,7 +42,11 @@ export function withTimeout(signal: AbortSignal | undefined, ms = REPLY_TIMEOUT_
   return c.signal
 }
 
+/** 最後にログイン切れになった時刻。それより前に頼んだ通信が後から届いても、ログインできている証拠にはしない */
+let expiredAt = -Infinity
+
 export async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
+  const startedAt = performance.now()
   const res = await fetch(input, { ...init, redirect: 'manual' }).catch((e: unknown) => {
     // 自分で止めたとき・時間切れのときは、その理由のまま伝える
     if (init?.signal?.aborted) throw init.signal.reason ?? e
@@ -48,8 +54,10 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
   })
   // opaqueredirect: Access がログイン画面へ転送しようとした。401/403: Worker がログインの証明を確かめられなかった
   if (res.type === 'opaqueredirect' || res.status === 401 || res.status === 403) {
+    expiredAt = performance.now()
     window.dispatchEvent(new Event(LOGIN_REQUIRED_EVENT))
     throw new LoginRequiredError()
   }
+  if (res.ok && startedAt > expiredAt) window.dispatchEvent(new Event(LOGIN_OK_EVENT))
   return res
 }

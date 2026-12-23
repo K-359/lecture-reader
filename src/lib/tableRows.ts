@@ -33,9 +33,10 @@ export function tableRows(page: PDFPageProxy, docId: string | null, pageNumber: 
 
 async function load(page: PDFPageProxy, docId: string | null, pageNumber: number, table: Box): Promise<TableRow[]> {
   const saved = docId ? await savedTableRows(docId, pageNumber, keyOf(table)) : null
-  if (saved) return saved
+  if (saved?.length) return saved
   const rows = await findTableRows(await captureRegion(page, table))
-  if (docId) void rememberTableRows(docId, pageNumber, keyOf(table), rows)
+  // AI が断ったときの空の答えは覚えない（次に開いたときに聞き直す）
+  if (docId && rows.length) void rememberTableRows(docId, pageNumber, keyOf(table), rows)
   return rows
 }
 
