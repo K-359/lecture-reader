@@ -8,22 +8,27 @@ import { stream } from 'hono/streaming'
 import {
   buildExplainPrompt,
   buildReadPrompt,
-  EXPLAIN_SCHEMA,
+  EXPLAIN_STEPS_SCHEMA,
+  EXPLAIN_SUMMARY_SCHEMA,
   EXPLAIN_SYSTEM_PROMPT,
   FIGURE_KINDS,
   FIGURES_SCHEMA,
   ASK_SCHEMA,
-  SPEECH_SCHEMA,
+  MATH_SCHEMA,
   TABLE_SCHEMA,
   TABLE_SYSTEM_PROMPT,
-  SPEECH_SYSTEM_PROMPT,
-  buildSpeechPrompt,
+  MATH_SYSTEM_PROMPT,
+  buildMathPrompt,
+  buildReadRegionPrompt,
+  type PageLine,
   ASK_SYSTEM_PROMPT,
   buildAskPrompt,
   type AskTurn,
   FIGURES_SYSTEM_PROMPT,
   buildFiguresPrompt,
   type ImageSize,
+  STEPS_ONLY,
+  SUMMARY_ONLY,
   SYSTEM_PROMPT,
   type ExplainTarget,
   type ReadUnit,
@@ -97,6 +102,8 @@ type ReadRequest = {
   x: number
   y: number
   unit: ReadUnit
+  /** true なら、クリックした位置ではなく、画像に描いた赤い四角の中をすべて書き起こす */
+  region?: boolean
 }
 
 function isReadRequest(body: unknown): body is ReadRequest {
@@ -219,7 +226,7 @@ app.post('/api/read', async (c) => {
           content: [
             imageBlock(body.pageImage),
             imageBlock(body.detailImage),
-            { type: 'text', text: buildReadPrompt(body.x, body.y, body.unit) },
+            { type: 'text', text: body.region ? buildReadRegionPrompt() : buildReadPrompt(body.x, body.y, body.unit) },
           ],
         },
       ],
@@ -229,10 +236,12 @@ app.post('/api/read', async (c) => {
       return c.json({ error: 'この部分は読み取れませんでした。' }, 422)
     }
 
-    const text = response.content
-      .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-      .join('')
-      .trim()
+    const text = withoutRemarks(
+      response.content
+        .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+        .join('')
+        .trim(),
+    )
 
     console.log(
       `[read] ${Date.now() - startedAt}ms model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
@@ -242,6 +251,16 @@ app.post('/api/read', async (c) => {
     return c.json(...apiErrorResponse('read', error))
   }
 })
+
+/** 書き起こしに混ざった、AI の断り書き（「見出しは赤い四角の外にあるため…」など）を除く。画像に描いた印は、資料には出てこない */
+export function withoutRemarks(text: string): string {
+  if (!/赤い(?:四角|丸|円|印|枠)/.test(text)) return text
+  return text
+    .split(/(?<=[。\n])/)
+    .filter((s) => !/赤い(?:四角|丸|円|印|枠)|[12]枚目/.test(s))
+    .join('')
+    .trim()
+}
 
 /** Claude API のエラーを、画面に出す日本語のメッセージと HTTP の状態コードにする */
 function apiErrorResponse(tag: string, error: unknown): [{ error: string }, 429 | 500 | 502] {
@@ -281,9 +300,22 @@ type ExplainRequest = {
   pageWidth: number
   pageHeight: number
   target: ExplainTarget
+  pageText?: string
 }
 
 const isUnit = (v: unknown): v is number => typeof v === 'number' && v >= 0 && v <= 1
+/** PDF から取り出した行の一覧。位置がおかしいものがあれば、番号がずれないよう、全体を使わない */
+function pageLines(raw: unknown): PageLine[] {
+  if (!Array.isArray(raw) || raw.length > 400) return []
+  const lines = raw.flatMap((l: unknown) => {
+    const o = l as Record<string, unknown> | null
+    if (typeof o?.text !== 'string' || !['left', 'top', 'right', 'bottom'].every((k) => typeof o[k] === 'number' && Number.isFinite(o[k]))) return []
+    const { left, top, right, bottom } = o as { left: number; top: number; right: number; bottom: number }
+    return [{ text: o.text.slice(0, 200), left, top, right, bottom, formula: o.formula === true }]
+  })
+  return lines.length === raw.length ? lines : []
+}
+
 const isSize = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 16 && v <= 4096
 
 function isExplainTarget(t: unknown): t is ExplainTarget {
@@ -311,7 +343,7 @@ function isExplainRequest(body: unknown): body is ExplainRequest {
 type Box = { left: number; top: number; right: number; bottom: number }
 type Kind = (typeof FIGURE_KINDS)[number]
 type Step = { text: string; box: Box | null }
-type Explanation = { kind: Kind; summary: string; bbox: Box | null; steps: Step[] }
+type Explanation = { kind: Kind; summary: string; bbox: Box | null }
 
 /** モデルが返したピクセル座標 [左, 上, 右, 下] を、ページに対する 0〜1 の割合にする。おかしければ null */
 function toBox(raw: unknown, size: ImageSize): Box | null {
@@ -326,10 +358,26 @@ function toBox(raw: unknown, size: ImageSize): Box | null {
   return box.right - box.left > 0.01 && box.bottom - box.top > 0.01 ? box : null
 }
 
+/** モデルの答えた行の番号（1 から）を、0 からの番号にする。ない番号と重なりは除く */
+function lineNumbers(raw: unknown, count: number): number[] {
+  if (!Array.isArray(raw)) return []
+  return [...new Set(raw.filter((v): v is number => Number.isInteger(v) && v >= 1 && v <= count).map((v) => v - 1))]
+}
+
 function figureBox(raw: unknown, target: ExplainTarget, size: ImageSize): Box | null {
   // 範囲を選んだときは、選んだ範囲をそのまま枠にする
   if (target.type === 'rect') return { left: target.left, top: target.top, right: target.right, bottom: target.bottom }
   return toBox(raw, size)
+}
+
+/** くわしい説明の文を確かめて整える */
+function toSteps(raw: unknown, size: ImageSize): Step[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap((s: unknown): Step[] => {
+    const o = s as Record<string, unknown> | null
+    const text = typeof o?.text === 'string' ? o.text.trim() : ''
+    return text ? [{ text, box: toBox(o?.box, size) }] : []
+  })
 }
 
 /** モデルの返した JSON を確かめて整える */
@@ -338,36 +386,27 @@ function toExplanation(raw: unknown, target: ExplainTarget, size: ImageSize): Ex
   const r = raw as Record<string, unknown>
   if (typeof r.summary !== 'string') return null
   const kind = FIGURE_KINDS.find((k) => k === r.kind) ?? 'other'
-  const steps = Array.isArray(r.steps)
-    ? r.steps.flatMap((s: unknown): Step[] => {
-        const o = s as Record<string, unknown> | null
-        const text = typeof o?.text === 'string' ? o.text.trim() : ''
-        return text ? [{ text, box: toBox(o?.box, size) }] : []
-      })
-    : []
-  return { kind, summary: r.summary.trim(), bbox: figureBox(r.box, target, size), steps }
+  return { kind, summary: r.summary.trim(), bbox: figureBox(r.box, target, size) }
 }
 
-/**
- * 書きかけの JSON から、kind・summary・box がそろったらそれだけ取り出す。
- * スキーマでこの3つを steps より先に書かせているので、くわしい説明を待たずに読み始められる
- */
-function parseEarly(partial: string): { kind: unknown; summary: string; box: unknown } | null {
-  const kind = /"kind"\s*:\s*"(\w+)"/.exec(partial)
-  const summary = /"summary"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(partial)
-  const box = /"box"\s*:\s*(\[[^\]]*\])/.exec(partial)
-  if (!kind || !summary || !box) return null
+/** 返事の文字の部分を JSON として読む。途切れていたら null */
+function parseReply(response: Anthropic.Message): unknown {
   try {
-    return { kind: kind[1], summary: JSON.parse(summary[1]) as string, box: JSON.parse(box[1]) }
+    return JSON.parse(response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join(''))
   } catch {
+    // max_tokens で途切れたときなど
     return null
   }
 }
 
+/** くわしい説明が要らないもの（書き起こしだけの文章と、何もない場所） */
+const NO_STEPS: readonly Kind[] = ['text', 'none']
+
 /**
- * 図を説明する。返事は1行1つの JSON（NDJSON）で、少しずつ送る。
- * - {"type":"summary", kind, summary, bbox}: ひとことと図の範囲がそろった時点で、先に送る
- * - {"type":"done", kind, summary, bbox, steps}: 全部そろったら送る
+ * 図を説明する。ひとこととくわしい説明を、別々に同時に頼む（SUMMARY_ONLY・STEPS_ONLY の説明を参照）。
+ * 返事は1行1つの JSON（NDJSON）で、できたものから送る。
+ * - {"type":"summary", kind, summary, bbox}: ひとことと図の範囲。先に送る
+ * - {"type":"done", kind, summary, bbox, steps}: くわしい説明までそろったら送る
  * - {"type":"error", error}: 途中で失敗したとき
  */
 app.post('/api/explain', async (c) => {
@@ -377,86 +416,83 @@ app.post('/api/explain', async (c) => {
   }
   const size = { width: body.pageWidth, height: body.pageHeight }
   const startedAt = Date.now()
+  const stop = new AbortController()
+  const prompt = buildExplainPrompt(body.target, size, typeof body.pageText === 'string' ? body.pageText.slice(0, 4000) : '')
+  const messages = (only: string): Anthropic.MessageParam[] => [
+    { role: 'user', content: [imageBlock(body.pageImage), imageBlock(body.detailImage), { type: 'text', text: prompt + only }] },
+  ]
+  const summarizing = client().messages.create(
+    {
+      model: model(),
+      max_tokens: 4000,
+      thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
+      output_config: { effort: effort(), format: { type: 'json_schema', schema: EXPLAIN_SUMMARY_SCHEMA } },
+      system: EXPLAIN_SYSTEM_PROMPT,
+      messages: messages(SUMMARY_ONLY),
+    },
+    { signal: stop.signal },
+  )
+  const detailing = client().messages.create(
+    {
+      model: model(),
+      max_tokens: 8000,
+      // 考えずに書かせると、矢印の行き先や点の位置をよく間違える。ひとことを読んでいる間に考えさせる
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'low', format: { type: 'json_schema', schema: EXPLAIN_STEPS_SCHEMA } },
+      system: EXPLAIN_SYSTEM_PROMPT,
+      messages: messages(STEPS_ONLY),
+    },
+    { signal: stop.signal, timeout: AI_LONG_TIMEOUT_MS },
+  )
+  // ひとことを待つ間に失敗しても、だれも受け取っていない例外にしない（あとで受け取る）
+  detailing.catch(() => undefined)
+  c.req.raw.signal.addEventListener('abort', () => stop.abort(), { once: true })
 
-  const ms = client().messages.stream({
-    model: model(),
-    max_tokens: 4000,
-    thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
-    output_config: { effort: effort(), format: { type: 'json_schema', schema: EXPLAIN_SCHEMA } },
-    system: EXPLAIN_SYSTEM_PROMPT,
-    messages: [
-      {
-        role: 'user',
-        content: [
-          imageBlock(body.pageImage),
-          imageBlock(body.detailImage),
-          { type: 'text', text: buildExplainPrompt(body.target, size) },
-        ],
-      },
-    ],
-  })
-
-  // 送る準備ができる前に届いた行は、ためておく
-  const queued: string[] = []
-  let write: ((line: string) => Promise<void>) | null = null
-  const emit = (obj: object) => {
-    const line = `${JSON.stringify(obj)}\n`
-    if (write) void write(line)
-    else queued.push(line)
-  }
-
-  let sentSummary = false
-  let summaryMs = 0
-  ms.on('text', (_delta, snapshot) => {
-    if (sentSummary) return
-    const early = parseEarly(snapshot)
-    if (!early) return
-    sentSummary = true
-    summaryMs = Date.now() - startedAt
-    const kind = FIGURE_KINDS.find((k) => k === early.kind) ?? 'other'
-    emit({ type: 'summary', kind, summary: early.summary.trim(), bbox: figureBox(early.box, body.target, size) })
-  })
-
-  // 最初の文字が届くまでに失敗したら（APIキーの間違いや混雑など）、ふつうのエラーとして返す
+  // ひとことが作れなかったら（APIキーの間違いや混雑など）、ふつうのエラーとして返す
+  let first: Explanation | null
   try {
-    await firstText(ms)
+    const response = await summarizing
+    if (response.stop_reason === 'refusal') {
+      stop.abort()
+      return c.json({ error: 'この部分は説明できませんでした。' }, 422)
+    }
+    first = toExplanation(parseReply(response), body.target, size)
   } catch (error) {
+    stop.abort()
+    if (c.req.raw.signal.aborted) return c.body(null, 204)
     return c.json(...apiErrorResponse('explain', error))
   }
+  if (!first) {
+    stop.abort()
+    console.error('[explain] 返事の形が正しくありません')
+    return c.json({ error: '図の説明を作れませんでした。' }, 502)
+  }
+  const { kind, summary, bbox } = first
+  const summaryMs = Date.now() - startedAt
 
   c.header('Content-Type', 'application/x-ndjson; charset=utf-8')
   c.header('Cache-Control', 'no-store')
   return stream(c, async (out) => {
     // ブラウザが読み取りをやめたら（別の場所を押したなど）、モデルへの依頼も止める
-    out.onAbort(() => ms.abort())
-    write = (line) => out.write(line).then(() => undefined)
-    for (const line of queued.splice(0)) await out.write(line)
+    out.onAbort(() => stop.abort())
+    const send = (obj: object) => out.write(`${JSON.stringify(obj)}\n`)
+    await send({ type: 'summary', kind, summary, bbox })
+    if (NO_STEPS.includes(kind)) {
+      stop.abort()
+      await send({ type: 'done', kind, summary, bbox, steps: [] })
+      return
+    }
     try {
-      const response = await ms.finalMessage()
-      if (response.stop_reason === 'refusal') {
-        emit({ type: 'error', error: 'この部分は説明できませんでした。' })
-        return
-      }
-      const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
-      let parsed: unknown = null
-      try {
-        parsed = JSON.parse(json)
-      } catch {
-        // max_tokens で途切れたときなど
-      }
-      const explanation = toExplanation(parsed, body.target, size)
+      const response = await detailing
+      const steps = toSteps((parseReply(response) as Record<string, unknown> | null)?.steps, size)
       console.log(
-        `[explain] summary ${summaryMs}ms / done ${Date.now() - startedAt}ms ${body.target.type} model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
+        `[explain] summary ${summaryMs}ms / done ${Date.now() - startedAt}ms ${body.target.type} ${kind} model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
       )
-      if (!explanation) {
-        console.error('[explain] 返事の形が正しくありません:', json.slice(0, 200))
-        emit({ type: 'error', error: '図の説明を作れませんでした。' })
-        return
-      }
-      emit({ type: 'done', ...explanation })
+      if (response.stop_reason === 'refusal' || steps.length === 0) await send({ type: 'error', error: '図のくわしい説明を作れませんでした。' })
+      else await send({ type: 'done', kind, summary, bbox, steps })
     } catch (error) {
-      if (ms.aborted) return
-      emit({ type: 'error', error: apiErrorResponse('explain', error)[0].error })
+      if (stop.signal.aborted) return
+      await send({ type: 'error', error: apiErrorResponse('explain', error)[0].error })
     }
   })
 })
@@ -466,7 +502,8 @@ app.post('/api/explain', async (c) => {
 /**
  * ページ全体の画像から、図（線や矢印で描いた図・グラフ・表・写真など）の範囲と、ページの要点のひとことを答えさせる。
  * ↓で順に読むとき、図の中のラベルをばらばらに読まず、図をまとめて説明するのに使う。
- * 返事: { figures: [{ kind, box }], summary }（box はページに対する 0〜1 の割合）
+ * lines（PDF から取り出した行の一覧）を渡すと、図の部品になっている行の番号（0 から）も labels に入れる。
+ * 返事: { figures: [{ kind, box, labels }], summary }（box はページに対する 0〜1 の割合）
  */
 app.post('/api/figures', async (c) => {
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
@@ -474,19 +511,20 @@ app.post('/api/figures', async (c) => {
     return c.json({ error: 'リクエストの形式が正しくありません。' }, 400)
   }
   const size = { width: body.pageWidth, height: body.pageHeight }
+  const lines = pageLines(body.lines)
   const startedAt = Date.now()
   try {
     const response = await client().messages.create(
       {
         model: model(),
-        max_tokens: 2000,
+        max_tokens: 4000,
         thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
         output_config: { effort: effort(), format: { type: 'json_schema', schema: FIGURES_SCHEMA } },
         system: FIGURES_SYSTEM_PROMPT,
         messages: [
           {
             role: 'user',
-            content: [imageBlock(body.pageImage), { type: 'text', text: buildFiguresPrompt(size) }],
+            content: [imageBlock(body.pageImage), { type: 'text', text: buildFiguresPrompt(size, lines) }],
           },
         ],
       },
@@ -505,7 +543,7 @@ app.post('/api/figures', async (c) => {
       ? parsed.figures.flatMap((f: unknown) => {
           const o = f as Record<string, unknown> | null
           const box = toBox(o?.box, size)
-          return box ? [{ kind: typeof o?.kind === 'string' ? o.kind : 'other', box }] : []
+          return box ? [{ kind: typeof o?.kind === 'string' ? o.kind : 'other', box, labels: lineNumbers(o?.labels, lines.length) }] : []
         })
       : []
     console.log(
@@ -681,65 +719,62 @@ function partialJsonString(snapshot: string, key: string): string | null {
   }
 }
 
-// ---------- 記号や式を含む行の読み方 ----------
+// ---------- 式の書き起こし ----------
 
 /**
- * 記号や式を含む行を、音声合成でそのまま読める日本語に直させる（「(10 + 15) / 3 = 20」→「10たす15を3で割ると、20」）。
- * 上付き・下付きなど PDF の文字データで崩れる所を確かめられるよう、ページ全体の画像も見せる。
- * 返事: { speech: [{ text, speech }] }（直せた行だけ）
+ * ページの中の式を、まとまりごとに書き起こさせる。PDF の文字データは、式の添え字が別の字に化け、分数や行列がばらばらなので、
+ * ページの画像を見せて読ませる。行の一覧（lines）は、どの行がどのまとまりに入るかを番号で答えさせるために渡す。
+ * 返事: { items: [{ lines, text, say }] }（lines は行の番号（0 から）。text・say の中の式は $…$ の LaTeX。say は空のことが多い）
  */
-app.post('/api/speech', async (c) => {
+app.post('/api/math', async (c) => {
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+  const lines = pageLines(body?.lines)
   if (!body || typeof body.pageImage !== 'string' || !isSize(body.pageWidth) || !isSize(body.pageHeight)) {
     return c.json({ error: 'リクエストの形式が正しくありません。' }, 400)
   }
+  if (lines.length === 0) return c.json({ items: [] })
   const size = { width: body.pageWidth, height: body.pageHeight }
-  // 多すぎるときは先頭から
-  const lines = (Array.isArray(body.lines) ? body.lines : [])
-    .flatMap((l: unknown) => {
-      const o = l as Record<string, unknown> | null
-      return typeof o?.text === 'string' && isUnit(o.x) && isUnit(o.y) ? [{ text: o.text.slice(0, 300), x: o.x, y: o.y }] : []
-    })
-    .slice(0, 60)
-  if (lines.length === 0) return c.json({ speech: [] })
   const startedAt = Date.now()
   try {
     const response = await client().messages.create(
       {
         model: model(),
-        max_tokens: 6000,
+        max_tokens: 8000,
         thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
-        output_config: { effort: effort(), format: { type: 'json_schema', schema: SPEECH_SCHEMA } },
-        system: SPEECH_SYSTEM_PROMPT,
+        output_config: { effort: effort(), format: { type: 'json_schema', schema: MATH_SCHEMA } },
+        system: MATH_SYSTEM_PROMPT,
         messages: [
-          { role: 'user', content: [imageBlock(body.pageImage), { type: 'text', text: buildSpeechPrompt(size, lines) }] },
+          { role: 'user', content: [imageBlock(body.pageImage), { type: 'text', text: buildMathPrompt(size, lines) }] },
         ],
       },
       { signal: c.req.raw.signal, timeout: AI_LONG_TIMEOUT_MS },
     )
-    if (response.stop_reason === 'refusal') return c.json({ speech: [] })
+    if (response.stop_reason === 'refusal') return c.json({ items: [] })
     const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
-    let parsed: { lines?: unknown } = {}
+    let parsed: { items?: unknown } = {}
     try {
-      parsed = JSON.parse(json) as { lines?: unknown }
+      parsed = JSON.parse(json) as { items?: unknown }
     } catch {
-      console.error('[speech] 返事の形が正しくありません:', json.slice(0, 200))
-      return c.json({ error: '読み方を作れませんでした。' }, 502)
+      console.error('[math] 返事の形が正しくありません:', json.slice(0, 200))
+      return c.json({ error: '式を書き起こせませんでした。' }, 502)
     }
-    // 行の番号で、どの行の読み方かを決める（一部の行が抜けていても、ほかの行は使える）
-    const speech = (Array.isArray(parsed.lines) ? parsed.lines : []).flatMap((r: unknown) => {
+    const used = new Set<number>()
+    const items = (Array.isArray(parsed.items) ? parsed.items : []).flatMap((r: unknown) => {
       const o = r as Record<string, unknown> | null
-      const line = lines[(typeof o?.line === 'number' ? o.line : 0) - 1]
-      const said = typeof o?.speech === 'string' ? o.speech.trim() : ''
-      return line && said ? [{ text: line.text, speech: said }] : []
+      const text = typeof o?.text === 'string' ? o.text.trim() : ''
+      // 2 つのまとまりに入った行は、先のほうのものとする
+      const own = lineNumbers(o?.lines, lines.length).filter((n) => !used.has(n))
+      if (!text || own.length === 0) return []
+      own.forEach((n) => used.add(n))
+      return [{ lines: own, text, say: typeof o?.say === 'string' ? o.say.trim() : '' }]
     })
     console.log(
-      `[speech] ${Date.now() - startedAt}ms ${speech.length}/${lines.length}行 model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
+      `[math] ${Date.now() - startedAt}ms ${items.length}個 ${lines.length}行 model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
     )
-    return c.json({ speech })
+    return c.json({ items })
   } catch (error) {
     if (c.req.raw.signal.aborted) return c.body(null, 204)
-    return c.json(...apiErrorResponse('speech', error))
+    return c.json(...apiErrorResponse('math', error))
   }
 })
 

@@ -7,13 +7,19 @@
  * PDF は中身のハッシュ（SHA-256）で見分ける。名前を変えても同じ PDF なら同じものとして扱う。
  * 保存に失敗しても（容量がいっぱい・プライベートブラウズなど）、アプリはそのまま使えるようにする。
  */
-import type { Explanation, LineReading, PageInfo, TableRow } from './api'
-import type { Box } from './textLayer'
+import type { Explanation, MathItem, PageInfo, TableRow } from './api'
 
 /** 覚えておく PDF の数。古いものから消す */
 const MAX_FILES = 5
 /** 1 ページに覚えておく図の説明の数 */
 const MAX_EXPLANATIONS_PER_PAGE = 20
+
+/**
+ * AI に聞いて覚えたものの版。聞き方を変えて前の答えが使えなくなったら上げる（前のものは、その PDF を次に開いたときに消す）。
+ * 2: 式を LaTeX で書き起こすようにした
+ */
+const GENERATION = 'v2'
+const pageKey = (id: string, page: number) => `${id}:${GENERATION}:${page}`
 
 export type RecentFile = { id: string; name: string; page: number; openedAt: number }
 type FileRecord = RecentFile & { data: Blob }
@@ -104,6 +110,7 @@ export async function rememberFile(id: string, name: string, data: Blob): Promis
       (a, b) => b.openedAt - a.openedAt,
     )
     for (const f of all.slice(MAX_FILES)) await forgetFile(f.id)
+    void forgetOldAnswers(id).catch(() => undefined)
     // iPad の Safari が容量不足のときに勝手に消さないよう頼んでおく（断られても困らない）
     void navigator.storage?.persist?.()
     return page
@@ -112,6 +119,13 @@ export async function rememberFile(id: string, name: string, data: Blob): Promis
     console.warn('PDF を端末に覚えられませんでした', e)
     return page
   }
+}
+
+/** 前の版で覚えた、AI の答えを消す */
+async function forgetOldAnswers(id: string): Promise<void> {
+  const explanations = await store('explanations', 'readwrite')
+  const keys = (await done(explanations.getAllKeys())) as string[]
+  for (const key of keys.filter((k) => k.startsWith(`${id}:`) && !k.startsWith(`${id}:${GENERATION}:`))) await done(explanations.delete(key))
 }
 
 export async function forgetFile(id: string): Promise<void> {
@@ -165,7 +179,7 @@ export async function rememberPage(id: string, page: number): Promise<void> {
 
 export async function savedExplanations(id: string, page: number): Promise<SavedExplanation[]> {
   try {
-    const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}`))) as ExplanationRecord | undefined
+    const rec = (await done((await store('explanations', 'readonly')).get(pageKey(id, page)))) as ExplanationRecord | undefined
     return rec?.items ?? []
   } catch {
     return []
@@ -175,7 +189,7 @@ export async function savedExplanations(id: string, page: number): Promise<Saved
 export async function rememberExplanation(id: string, page: number, ex: SavedExplanation): Promise<void> {
   if (!ex.bbox) return
   try {
-    const key = `${id}:${page}`
+    const key = pageKey(id, page)
     const explanations = await store('explanations', 'readwrite')
     const rec = (await done(explanations.get(key))) as ExplanationRecord | undefined
     const items = [ex, ...(rec?.items ?? [])].slice(0, MAX_EXPLANATIONS_PER_PAGE)
@@ -185,21 +199,18 @@ export async function rememberExplanation(id: string, page: number, ex: SavedExp
   }
 }
 
-type FiguresRecord = { key: string; figures: Box[]; kinds?: string[]; summary?: string }
+type FiguresRecord = { key: string } & PageInfo
 type TableRecord = { key: string; rows: TableRow[] }
-type ReadingsRecord = { key: string; readings: LineReading[] }
+type MathRecord = { key: string; items: MathItem[] }
 
 /**
- * ページの図の範囲と要点。まだ聞いていなければ null（要点を聞く前に覚えたものも、聞き直すので null）。
+ * ページの図の範囲と要点。まだ聞いていなければ null。
  * 図の説明と同じ置き場所に「:figures」を付けた名前で置く（PDF を消すと一緒に消える）
  */
 export async function savedFigures(id: string, page: number): Promise<PageInfo | null> {
   try {
-    const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}:figures`))) as FiguresRecord | undefined
-    // 要点や図の種類を聞く前に覚えたものは、聞き直す
-    return rec && typeof rec.summary === 'string' && Array.isArray(rec.kinds)
-      ? { figures: rec.figures, kinds: rec.kinds, summary: rec.summary }
-      : null
+    const rec = (await done((await store('explanations', 'readonly')).get(`${pageKey(id, page)}:figures`))) as FiguresRecord | undefined
+    return rec ? { figures: rec.figures, kinds: rec.kinds, summary: rec.summary, labels: rec.labels } : null
   } catch {
     return null
   }
@@ -207,34 +218,34 @@ export async function savedFigures(id: string, page: number): Promise<PageInfo |
 
 export async function rememberFigures(id: string, page: number, info: PageInfo): Promise<void> {
   try {
-    await done((await store('explanations', 'readwrite')).put({ key: `${id}:${page}:figures`, ...info } satisfies FiguresRecord))
+    await done((await store('explanations', 'readwrite')).put({ key: `${pageKey(id, page)}:figures`, ...info } satisfies FiguresRecord))
   } catch (e) {
     console.warn('ページの図の範囲を端末に覚えられませんでした', e)
   }
 }
 
-/** 記号や式を含む行の読み方。まだ聞いていなければ null */
-export async function savedReadings(id: string, page: number): Promise<LineReading[] | null> {
+/** 式の書き起こし。まだ聞いていなければ null */
+export async function savedMath(id: string, page: number): Promise<MathItem[] | null> {
   try {
-    const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}:speech`))) as ReadingsRecord | undefined
-    return rec?.readings ?? null
+    const rec = (await done((await store('explanations', 'readonly')).get(`${pageKey(id, page)}:math`))) as MathRecord | undefined
+    return rec?.items ?? null
   } catch {
     return null
   }
 }
 
-export async function rememberReadings(id: string, page: number, readings: LineReading[]): Promise<void> {
+export async function rememberMath(id: string, page: number, items: MathItem[]): Promise<void> {
   try {
-    await done((await store('explanations', 'readwrite')).put({ key: `${id}:${page}:speech`, readings } satisfies ReadingsRecord))
+    await done((await store('explanations', 'readwrite')).put({ key: `${pageKey(id, page)}:math`, items } satisfies MathRecord))
   } catch (e) {
-    console.warn('行の読み方を端末に覚えられませんでした', e)
+    console.warn('式の書き起こしを端末に覚えられませんでした', e)
   }
 }
 
 /** 表を1行ずつ読む文。key は表の範囲から作る名前。まだ聞いていなければ null */
 export async function savedTableRows(id: string, page: number, key: string): Promise<TableRow[] | null> {
   try {
-    const rec = (await done((await store('explanations', 'readonly')).get(`${id}:${page}:table:${key}`))) as TableRecord | undefined
+    const rec = (await done((await store('explanations', 'readonly')).get(`${pageKey(id, page)}:table:${key}`))) as TableRecord | undefined
     return rec?.rows ?? null
   } catch {
     return null
@@ -243,7 +254,7 @@ export async function savedTableRows(id: string, page: number, key: string): Pro
 
 export async function rememberTableRows(id: string, page: number, key: string, rows: TableRow[]): Promise<void> {
   try {
-    await done((await store('explanations', 'readwrite')).put({ key: `${id}:${page}:table:${key}`, rows } satisfies TableRecord))
+    await done((await store('explanations', 'readwrite')).put({ key: `${pageKey(id, page)}:table:${key}`, rows } satisfies TableRecord))
   } catch (e) {
     console.warn('表の行を端末に覚えられませんでした', e)
   }

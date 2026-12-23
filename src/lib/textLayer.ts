@@ -23,6 +23,8 @@ type Run = {
   baseline: number
   /** 右上に小さく置かれた字（指数など） */
   raised?: boolean
+  /** 数式用の文字（𝑤 など） */
+  math?: boolean
 }
 
 type Line = {
@@ -32,6 +34,8 @@ type Line = {
   baseline: number
   /** 文字が抜け落ちた切れはしらしい */
   cut?: boolean
+  /** 数式の行。添え字などが別の字に化けていることが多く、文字データは当てにできない */
+  math?: boolean
 }
 
 export type TextHit = {
@@ -45,12 +49,25 @@ export type TextHit = {
    * フォントに文字の対応表がない、または対応表が壊れている PDF で起こる
    */
   garbled?: boolean
+  /** 数式を含み、文字データが当てにできない。AI が書き起こしたもの（formula）がなければ、ページの画像を見せて読ませる */
+  math?: boolean
+  /** 行ごとの、数式の行か（lines と同じ並び） */
+  mathLines?: boolean[]
+  /** AI が画像を見て書き起こしたもの（pageMath.ts）。これがあれば、lines の代わりにこれを読み、画面に出す */
+  formula?: { text: string; say: string }
 }
+
+/** ページの 1 行（範囲はページに対する 0〜1 の割合）。AI に「どの行がどのまとまりか」を番号で聞くときの一覧 */
+export type PageLine = { text: string; box: Box; math: boolean }
 
 const CJK = /[　-ヿ㐀-鿿豈-﫿＀-￯]/
 const ASCII_WORD = /[A-Za-z0-9]/
 /** 行頭の箇条書きの印・番号 */
 const BULLET = /^\s*([•・●○◦▪■□◆◇▶►‣\-–*]|\d+[.)．、]|[①-⑳❶-❿➀-➓]|[(（]\d+[)）])\s*/
+/** 数式用の英字・数字（𝑤・𝟏 など。Cambria Math などのフォントで入っている） */
+const MATH_LETTER = /[\u{1d400}-\u{1d7ff}\u210e]/u
+/** 式の添え字や記号が化けた、記号だけの切れはし（「"#」「$%% &!」など）。ふつうの文では、1 行がこれだけになることはない */
+const SYMBOL_JUNK = /^(?=.*["#$%&'!@`\\])[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e\d\s]{1,40}$/
 const SYMBOL_BULLET = /^\s*[•・●○◦▪■□◆◇▶►‣\-–*]\s*/
 /**
  * 箇条書きの印が、文字の対応表にない記号（Wingdings など）で描かれていると、制御文字や私用領域の文字として取り出される。
@@ -106,10 +123,13 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
     if (size <= 0) continue
     const left = tx[4]
     const baseline = tx[5]
+    // チェック印（Wingdings の ✓）は「ü」として取り出される。その 1 文字だけで置いてあれば、箇条書きの印とみなす
+    const mark = (UNMAPPED_MARK.test(str.trim()) || str.trim() === 'ü') && item.width <= size * 1.1
     runs.push({
-      str: UNMAPPED_MARK.test(str.trim()) && item.width <= size * 0.8 ? '•' : str,
+      str: mark ? '•' : str,
       size,
       baseline,
+      math: MATH_LETTER.test(item.str),
       box: { left, right: left + item.width, top: baseline - size * 0.9, bottom: baseline + size * 0.2 },
     })
   }
@@ -134,6 +154,7 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
     if (group) group.push(run)
     else groups.push([run])
   }
+  joinRows(groups)
 
   const lines: Line[] = splitColumns(groups, runs).map((g) => {
     let text = ''
@@ -146,13 +167,18 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
     }
     // 行の文字の大きさは、指数を除いて決める
     const sizes = (g.some((r) => !r.raised) ? g.filter((r) => !r.raised) : g).map((r) => r.size).sort((a, b) => a - b)
+    const line = closeUp(text.replace(/\s+/g, ' ').trim()).replace(/^ü\s*(?=[\u3040-\u30ff\u3400-\u9fff])/, '•')
     return {
-      text: text.replace(/\s+/g, ' ').trim(),
+      text: line,
+      math: g.some((r) => r.math) || SYMBOL_JUNK.test(line),
       box: g.map((r) => r.box).reduce(union),
       size: sizes[Math.floor(sizes.length / 2)],
       baseline: g[0].baseline,
     }
   })
+  // シェルの「$」だけの行などを式とみなさないよう、記号だけの切れはしは、ほかにも式らしい行があるページでだけ式とみなす
+  const formulas = groups.some((g) => g.some((r) => r.math)) || lines.some((l) => l.math && l.text.length > 1)
+  if (!formulas) for (const l of lines) l.math = false
   widenToDrawn(lines, drawn)
   lines.sort((a, b) => a.box.top - b.box.top)
   const result: PageLines = { lines, width: viewport.width, height: viewport.height }
@@ -176,6 +202,10 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
   return result
 }
 
+/** 均等割り付けで「ワ ー ク に 入 力」のように 1 字ずつ離して書いた所を、つなげる（ふつうの「入力 出力」はそのまま） */
+const closeUp = (text: string) =>
+  text.replace(/(?<![\u3040-\u30ff\u3400-\u9fff])(?:[\u3040-\u30ff\u3400-\u9fff] ){3,}[\u3040-\u30ff\u3400-\u9fff](?![\u3040-\u30ff\u3400-\u9fff])/g, (run) => run.replace(/ /g, ''))
+
 /**
  * 影や太字に見せるために、同じ文字を少しずらして重ねて書いてあるものを、1つにする（そのままだと同じ文を2回読む）。
  * 細い1文字（「ll」など）を並べて書いてあるものまで消さないよう、横のずれは文字の幅の半分より小さいものだけにする
@@ -194,6 +224,33 @@ function dropShadows(runs: Run[]) {
     return true
   })
   runs.splice(0, runs.length, ...rest)
+}
+
+/**
+ * 和文と欧文のフォントで文字の下端が少し違うと、「データ: 」「1,000」「画像」が下端の順に並んで、離れた組に分かれてしまう。
+ * 全部並べ終わってから見ると横に続いている組を、つなげる
+ */
+function joinRows(groups: Run[][]) {
+  const edges = (g: Run[]) => ({ left: Math.min(...g.map((r) => r.box.left)), right: Math.max(...g.map((r) => r.box.right)) })
+  const main = (g: Run[]) => g.reduce((a, b) => (b.box.right - b.box.left > a.box.right - a.box.left ? b : a))
+  for (let i = 0; i < groups.length; i++) {
+    for (let j = i + 1; j < groups.length; j++) {
+      const a = main(groups[i])
+      const b = main(groups[j])
+      // 大きさの違うもの（分数の上下・添え字）はつなげない
+      if (Math.min(a.size, b.size) / Math.max(a.size, b.size) < 0.8) continue
+      if (Math.abs(a.baseline - b.baseline) >= Math.min(a.size, b.size) * 0.3) continue
+      const p = edges(groups[i])
+      const q = edges(groups[j])
+      const gap = Math.max(q.left - p.right, p.left - q.right)
+      // 重なっているものは、別の行を重ねて書いたもの
+      if (gap < -a.size * 0.3 || gap >= Math.min(a.size, b.size)) continue
+      groups[i].push(...groups[j])
+      groups[i].sort((r, s) => r.box.left - s.box.left)
+      groups.splice(j, 1)
+      j = i
+    }
+  }
 }
 
 /** 段の間とみなす空白（文字の大きさに対する割合）。これより広く空いた所は、行にまとめる時点でもう分けてある */
@@ -413,15 +470,65 @@ function looksGarbled(raw: string, cut = false): boolean {
   return greek / chars.length >= 0.15 && GREEK_RUN.test(chars.join(''))
 }
 
+/** 日本語の文ではない、式の中身らしい短い行（「1 0」「= 4」「2σ」など） */
+const isFormulaPiece = (l: Line) => !CJK.test(l.text) && l.text.length <= 40 && !looksLikeCode(l.text)
+
+const mathGroups = new WeakMap<Line[], Map<Line, Line[]>>()
+
+/**
+ * 1 つの式は、分数の上と下・行列の中の数・指数が別々の行として取り出される。すぐ近くにある式の行と切れはしを、
+ * 1 つの組にまとめる。返り値は、組に入る行 → その組（上から順）
+ */
+function formulaGroups(lines: Line[]): Map<Line, Line[]> {
+  const known = mathGroups.get(lines)
+  if (known) return known
+  const groups = new Map<Line, Line[]>()
+  mathGroups.set(lines, groups)
+  if (!lines.some((l) => l.math)) return groups
+  const pieces = lines.filter((l) => l.math || isFormulaPiece(l))
+  const touches = (a: Line, b: Line) => {
+    const size = Math.max(a.size, b.size)
+    const dx = Math.max(a.box.left - b.box.right, b.box.left - a.box.right, 0)
+    const dy = Math.max(a.box.top - b.box.bottom, b.box.top - a.box.bottom, 0)
+    const beside = dy === 0 && dx < size * 1.3
+    // 上下につなげるのは、式の中身どうしだけ（日本語の文の行は、横に続く式とだけつなげる）
+    const stacked = dx === 0 && dy < size * 0.3 && isFormulaPiece(a) && isFormulaPiece(b)
+    return beside || stacked
+  }
+  const done = new Set<Line>()
+  for (const seed of pieces) {
+    if (!seed.math || done.has(seed)) continue
+    const group = [seed]
+    done.add(seed)
+    for (let i = 0; i < group.length; i++) {
+      for (const l of pieces) {
+        if (done.has(l) || !touches(group[i], l)) continue
+        done.add(l)
+        group.push(l)
+      }
+    }
+    group.sort((a, b) => lines.indexOf(a) - lines.indexOf(b))
+    for (const l of group) groups.set(l, group)
+  }
+  return groups
+}
+
 /** 「まとまり」: 行間が詰まっていて、同じくらいの文字の大きさで、次の箇条書きが始まるまでの行 */
 function expandBlock(lines: Line[], start: number): Line[] {
+  const formula = formulaGroups(lines)
+  const own = formula.get(lines[start])
+  // 式だけの組。日本語の文が入っていれば、文としてもつなげる（文の途中に式がある段落）
+  if (own?.every(isFormulaPiece)) return own
   const picked = [lines[start]]
 
   const isNextLine = (upper: Line, lower: Line) =>
     lower.box.top - upper.box.bottom < Math.min(upper.size, lower.size) * 0.8 &&
     lower.box.top > upper.box.top &&
     overlapsHorizontally(upper.box, lower.box) &&
-    similarSize(upper, lower)
+    similarSize(upper, lower) &&
+    // 式だけの行は、文とつなげない
+    !formula.get(upper)?.every(isFormulaPiece) &&
+    !formula.get(lower)?.every(isFormulaPiece)
 
   // 下へ
   let cur = lines[start]
@@ -445,7 +552,9 @@ function expandBlock(lines: Line[], start: number): Line[] {
       if (BULLET.test(prev.text)) break
     }
   }
-  return picked
+  // 文の行の横に続く式（行列など）も、同じまとまりに入れる
+  const beside = picked.flatMap((l) => formula.get(l) ?? []).filter((l) => !picked.includes(l))
+  return beside.length ? [...new Set([...picked, ...beside])].sort((a, b) => lines.indexOf(a) - lines.indexOf(b)) : picked
 }
 
 function joinLines(lines: Line[]): string {
@@ -462,14 +571,25 @@ function toHit(picked: Line[], width: number, height: number): TextHit | null {
   return {
     text,
     garbled: looksGarbled(text, picked.some((l) => l.cut)),
+    math: picked.some((l) => l.math) || undefined,
+    mathLines: picked.map((l) => l.math ?? false),
     lines: picked.map((l, i) => (i === 0 ? l.text.replace(SYMBOL_BULLET, '') : l.text)),
-    boxes: picked.map((l) => ({
-      left: l.box.left / width,
-      right: l.box.right / width,
-      top: l.box.top / height,
-      bottom: l.box.bottom / height,
-    })),
+    boxes: picked.map((l) => toUnit(l.box, width, height)),
   }
+}
+
+/** ページに対する 0〜1 の割合にする */
+const toUnit = (b: Box, width: number, height: number): Box => ({
+  left: b.left / width,
+  right: b.right / width,
+  top: b.top / height,
+  bottom: b.bottom / height,
+})
+
+/** ページの行の一覧（上から順）。AI に、行を番号で答えてもらうのに使う */
+export async function pageLines(page: PDFPageProxy): Promise<PageLine[]> {
+  const { lines, width, height } = await getLines(page)
+  return lines.map((l) => ({ text: l.text, box: toUnit(l.box, width, height), math: l.math ?? false }))
 }
 
 /** ページの文字を「まとまり」ごとに分けた一覧（並びはまだ読む順ではない）。↓キーで順に読むのに使う */

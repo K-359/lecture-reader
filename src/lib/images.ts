@@ -76,6 +76,19 @@ async function collectImages(page: PDFPageProxy): Promise<Box[]> {
   return boxes
 }
 
+/** 式とみなせる画像の大きさ（ページの面積に対する割合） */
+const PIECE_MIN_AREA = 0.0003
+const PIECE_MAX_AREA = 0.06
+
+/**
+ * 小さな画像の範囲。古い数式エディタの式は、1 つずつ画像として貼られていることがある（文字データにはない）。
+ * 飾りのアイコンのこともあるので、式かどうかは AI に見てもらう（pageMath.ts）
+ */
+export async function imagePieces(page: PDFPageProxy): Promise<Box[]> {
+  const pieces = (await collectImages(page).catch(() => [])).filter((b) => area(b) >= PIECE_MIN_AREA && area(b) <= PIECE_MAX_AREA)
+  return pieces.length <= 60 ? pieces : []
+}
+
 /** 1枚の図が何枚かの画像に分かれて貼られていることがあるので、重なるものや隣り合うものはまとめる */
 function mergeNearby(boxes: Box[], aspect: number): Box[] {
   const gapY = GAP / aspect

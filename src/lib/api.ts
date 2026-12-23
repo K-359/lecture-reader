@@ -1,6 +1,7 @@
 import { apiFetch, withTimeout } from './apiFetch'
 import type { CapturedImages } from './capture'
-import type { Box } from './textLayer'
+import { markBareMath, markMath } from './mathText'
+import type { Box, PageLine } from './textLayer'
 
 export type ReadUnit = 'line' | 'block'
 
@@ -10,24 +11,26 @@ export async function readAt(
   y: number,
   unit: ReadUnit,
   signal: AbortSignal,
+  /** 画像に描いた四角の中を、すべて書き起こす（x, y の近くだけではなく） */
+  region = false,
 ): Promise<string> {
   const res = await apiFetch('/api/read', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...images, x, y, unit }),
+    body: JSON.stringify({ ...images, x, y, unit, region }),
     signal: withTimeout(signal),
   })
   const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string }
   if (!res.ok || typeof data.text !== 'string') {
     throw new Error(data.error ?? '読み取りに失敗しました。')
   }
-  return data.text
+  return markMath(data.text)
 }
 
 /** 説明してほしい場所。point: クリックした点（その点にある図全体を説明）、rect: ドラッグで選んだ範囲 */
 export type ExplainTarget = ({ type: 'point'; x: number; y: number }) | ({ type: 'rect' } & Box)
 
-export type FigureKind = 'graph' | 'table' | 'flow' | 'diagram' | 'photo' | 'code' | 'text' | 'other' | 'none'
+export type FigureKind = 'graph' | 'table' | 'flow' | 'diagram' | 'photo' | 'code' | 'text' | 'formula' | 'other' | 'none'
 
 /** くわしい説明の1文と、その文が話している部分の範囲 */
 export type ExplainStep = { text: string; box: Box | null }
@@ -59,11 +62,13 @@ export async function explainAt(
   target: ExplainTarget,
   signal: AbortSignal,
   onSummary?: (s: ExplainSummary) => void,
+  /** ページの文字。図の中の記号や値が何を表すかを確かめるのに使う */
+  pageText = '',
 ): Promise<Explanation> {
   const res = await apiFetch('/api/explain', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...images, target }),
+    body: JSON.stringify({ ...images, target, pageText }),
     signal: withTimeout(signal),
   })
   if (!res.ok || !res.body) {
@@ -82,36 +87,43 @@ export async function explainAt(
       buffer = buffer.slice(nl + 1)
       if (!line) continue
       const msg = JSON.parse(line) as ExplainLine
-      if (msg.type === 'summary') onSummary?.(msg)
-      else if (msg.type === 'done') return msg
+      if (msg.type === 'summary') onSummary?.({ ...msg, summary: markMath(msg.summary) })
+      else if (msg.type === 'done') {
+        return { ...msg, summary: markMath(msg.summary), steps: msg.steps.map((st) => ({ ...st, text: markMath(st.text) })) }
+      }
       else throw new Error(msg.error)
     }
     if (done) throw new Error('図の説明を作れませんでした。')
   }
 }
 
-/** ページの図の範囲と、図の種類（figures と同じ並び。表は 'table'）と、ページの要点のひとこと */
-export type PageInfo = { figures: Box[]; kinds: string[]; summary: string }
+/**
+ * ページの図の範囲と、図の種類（figures と同じ並び。表は 'table'）と、ページの要点のひとこと。
+ * labels: 図の部品になっている行（箱の中の字・軸の名前など）の範囲。図の説明に含まれるので、別には読まない
+ */
+export type PageInfo = { figures: Box[]; kinds: string[]; summary: string; labels: Box[] }
 
-/** 記号や式を含む行の、AI が直した読み方（元の行と、読み方） */
-export type LineReading = { text: string; speech: string }
+/** 式を含むまとまり。lines はまとまりを作っている行の範囲、text は書き起こし、say は声に出すときだけ使う文（なければ空） */
+export type MathItem = { lines: Box[]; text: string; say: string }
+
+type PageImage = { pageImage: string; pageWidth: number; pageHeight: number }
+
+const sendLines = (lines: (PageLine & { formula?: boolean })[]) =>
+  lines.map(({ text, box, math, formula }) => ({ text, ...box, formula: formula ?? math }))
 
 /**
  * ページの図の範囲（線や矢印で描いた図・グラフ・表・写真など）と、ページの要点のひとことを AI に聞く。
- * 順に読むとき、図をまとめて説明し、タイトルの次に要点を言うのに使う
+ * 順に読むとき、図をまとめて説明し、タイトルの次に要点を言うのに使う。lines はページの行の一覧（図の部品の行を答えてもらう）
  */
-export async function findFigures(
-  image: { pageImage: string; pageWidth: number; pageHeight: number },
-  signal?: AbortSignal,
-): Promise<PageInfo> {
+export async function findFigures(image: PageImage, lines: PageLine[] = [], signal?: AbortSignal): Promise<PageInfo> {
   const res = await apiFetch('/api/figures', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(image),
+    body: JSON.stringify({ ...image, lines: sendLines(lines) }),
     signal: withTimeout(signal),
   })
   const data = (await res.json().catch(() => ({}))) as {
-    figures?: { box: Box; kind?: string }[]
+    figures?: { box: Box; kind?: string; labels?: number[] }[]
     summary?: string
     error?: string
   }
@@ -119,25 +131,28 @@ export async function findFigures(
   return {
     figures: data.figures.map((f) => f.box),
     kinds: data.figures.map((f) => f.kind ?? 'other'),
-    summary: typeof data.summary === 'string' ? data.summary : '',
+    summary: typeof data.summary === 'string' ? markMath(data.summary) : '',
+    labels: data.figures.flatMap((f) => (f.labels ?? []).flatMap((n) => (lines[n] ? [lines[n].box] : []))),
   }
 }
 
-/** 記号や式を含む行の読み方を AI に直してもらう。lines は行と、その行のはじめの位置（ページに対する割合） */
-export async function findReadings(
-  image: { pageImage: string; pageWidth: number; pageHeight: number },
-  lines: { text: string; x: number; y: number }[],
-  signal?: AbortSignal,
-): Promise<LineReading[]> {
-  const res = await apiFetch('/api/speech', {
+/** 書き間違いに気づいた AI が「… 実際には …」と書き直したものは、直したほうだけを使う */
+const corrected = (text: string) => text.replace(/^[\s\S]*(?:\.{3}|…|[。、）)$])\s*(?:実際には|正しくは|訂正)[:：、\s]*(?=\$)/, '')
+
+/** ページの中の式を、まとまりごとに書き起こしてもらう。lines はページの行の一覧（formula: 式らしい行） */
+export async function findMath(image: PageImage, lines: (PageLine & { formula: boolean })[], signal?: AbortSignal): Promise<MathItem[]> {
+  const res = await apiFetch('/api/math', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...image, lines }),
+    body: JSON.stringify({ ...image, lines: sendLines(lines) }),
     signal: withTimeout(signal),
   })
-  const data = (await res.json().catch(() => ({}))) as { speech?: LineReading[]; error?: string }
-  if (!res.ok || !Array.isArray(data.speech)) throw new Error(data.error ?? '読み方を作れませんでした。')
-  return data.speech
+  const data = (await res.json().catch(() => ({}))) as { items?: { lines: number[]; text: string; say?: string }[]; error?: string }
+  if (!res.ok || !Array.isArray(data.items)) throw new Error(data.error ?? '式を書き起こせませんでした。')
+  return data.items.flatMap((it) => {
+    const boxes = it.lines.flatMap((n) => (lines[n] ? [lines[n].box] : []))
+    return boxes.length ? [{ lines: boxes, text: markBareMath(markMath(corrected(it.text).replace(/^\s*[•・●○◦▪■□◆◇▶‣]\s*/, ''))), say: markBareMath(markMath(it.say ?? '')) }] : []
+  })
 }
 
 /** 声での質問のやり取り（同じページで続けて聞いたとき、前の質問を踏まえて答えてもらう） */
@@ -210,5 +225,5 @@ export async function findTableRows(images: CapturedImages, signal?: AbortSignal
   })
   const data = (await res.json().catch(() => ({}))) as { rows?: TableRow[]; error?: string }
   if (!res.ok || !Array.isArray(data.rows)) throw new Error(data.error ?? '表を読めませんでした。')
-  return data.rows
+  return data.rows.map((row) => ({ ...row, text: markMath(row.text) }))
 }

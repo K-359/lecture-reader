@@ -2,6 +2,7 @@ import { findFigures, type PageInfo } from './api'
 import { capturePage } from './capture'
 import { rememberFigures, savedFigures } from './library'
 import type { PDFPageProxy } from './pdf'
+import { pageLines } from './textLayer'
 
 /**
  * ページの図の範囲（線や矢印で描いた図・グラフ・表・写真など）と、ページの要点のひとこと。
@@ -18,7 +19,7 @@ const STEP_WAIT_MS = 10_000
 const memory = new WeakMap<PDFPageProxy, Promise<PageInfo>>()
 /** 待っても返事が来なかったページ。▼ を押すたびに待たせないよう、答えが届くまでは待たずに読む */
 const tooSlow = new WeakSet<PDFPageProxy>()
-const NOTHING: PageInfo = { figures: [], kinds: [], summary: '' }
+const NOTHING: PageInfo = { figures: [], kinds: [], summary: '', labels: [] }
 const isEmpty = (info: PageInfo) => info.figures.length === 0 && !info.summary
 
 export function pageFigures(page: PDFPageProxy, docId: string | null, pageNumber: number): Promise<PageInfo> {
@@ -37,7 +38,7 @@ export function pageFigures(page: PDFPageProxy, docId: string | null, pageNumber
 async function load(page: PDFPageProxy, docId: string | null, pageNumber: number): Promise<PageInfo> {
   const saved = docId ? await savedFigures(docId, pageNumber) : null
   if (saved && !isEmpty(saved)) return saved
-  const info = await findFigures(await capturePage(page))
+  const info = await findFigures(await capturePage(page), await pageLines(page).catch(() => []))
   // AI が断ったときの空の答えは覚えない（次に開いたときに聞き直す）
   if (docId && !isEmpty(info)) void rememberFigures(docId, pageNumber, info)
   return info
