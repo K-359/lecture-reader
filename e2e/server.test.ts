@@ -53,3 +53,24 @@ test('図の説明・質問: AI がつながったまま何も送ってこない
   for (const r of Object.values(done)) assert.match(r.error, /返事が来ませんでした/)
   assert.equal(Object.keys(done).length, 2)
 })
+
+test('公開版: ログインの公開鍵を取れなかっただけなら、ログイン切れ（403）とは言わない。通しもしない', async (t) => {
+  process.env.ACCESS_TEAM_DOMAIN = 'https://team.example.test'
+  process.env.ACCESS_AUD = 'aud'
+  const { default: worker } = await import('../server/worker.ts')
+  const part = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url')
+  const token = `${part({ alg: 'RS256', kid: 'k' })}.${part({ iss: 'https://team.example.test', aud: 'aud', exp: 4102444800 })}.${Buffer.from('x').toString('base64url')}`
+  const call = async (headers: Record<string, string>) => {
+    const r = await worker.request('https://app.example.test/api/health', { headers })
+    return { status: r.status, body: await r.text() }
+  }
+  const keys = t.mock.method(globalThis, 'fetch', async () => Promise.reject(new TypeError('network')))
+  assert.equal((await call({ 'Cf-Access-Jwt-Assertion': token })).status, 503)
+  keys.mock.mockImplementation(async () => new Response('busy', { status: 500 }))
+  assert.equal((await call({ 'Cf-Access-Jwt-Assertion': token })).status, 503)
+  // 証明がない・形が違う・知らない鍵で署名されているものは、今まで通り 403
+  keys.mock.mockImplementation(async () => Response.json({ keys: [] }))
+  assert.equal((await call({})).status, 403)
+  assert.equal((await call({ 'Cf-Access-Jwt-Assertion': 'abc' })).status, 403)
+  assert.equal((await call({ 'Cf-Access-Jwt-Assertion': token })).status, 403)
+})

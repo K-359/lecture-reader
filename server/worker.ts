@@ -9,13 +9,17 @@
  * 確かめられないリクエストは API キーを使う処理に進ませずに断る。Access の設定を忘れても、API の料金を他人に使われないようにするため。
  */
 import { Hono } from 'hono'
-import { createRemoteJWKSet, jwtVerify } from 'jose'
+import { createRemoteJWKSet, errors, jwtVerify } from 'jose'
 import { app } from './app.ts'
 
 const worker = new Hono()
 
 /** Access の公開鍵の一覧。一度取ったら同じ Worker の中で使い回す（jose が期限を見て取り直す） */
 let jwks: ReturnType<typeof createRemoteJWKSet> | null = null
+
+/** 証明そのものが正しくない（期限切れ・署名や宛先の違いなど）か。公開鍵を取れなかったときは false */
+const isBadToken = (e: unknown) =>
+  e instanceof errors.JOSEError && e.code !== 'ERR_JOSE_GENERIC' && e.code !== 'ERR_JWKS_TIMEOUT' && e.code !== 'ERR_JWKS_INVALID'
 
 worker.use('/api/*', async (c, next) => {
   const host = new URL(c.req.url).hostname
@@ -36,6 +40,8 @@ worker.use('/api/*', async (c, next) => {
     await jwtVerify(token, jwks, { issuer: team, audience: aud })
   } catch (e) {
     console.warn('[access] ログインの証明を確かめられませんでした:', e instanceof Error ? e.message : e)
+    // 公開鍵を取りに行けなかっただけなら、ログインが切れたとは言わない（通さないのは同じ）
+    if (!isBadToken(e)) return c.json({ error: '通信がうまくいきませんでした。少し待って、もう一度試してください。' }, 503)
     return c.json({ error: 'ログインの期限が切れました。ページを開き直してください。' }, 403)
   }
   await next()
