@@ -9,7 +9,8 @@ export type Item =
   | { text: string; x: number; y: number; size?: number }
   | { rect: [x: number, y: number, w: number, h: number]; fill?: boolean }
   | { image: [x: number, y: number, w: number, h: number]; gray?: number }
-export type PageSpec = { width?: number; height?: number; rotate?: number; items: Item[] }
+/** broken: ページの情報が壊れていて、開けないページにする */
+export type PageSpec = { width?: number; height?: number; rotate?: number; broken?: boolean; items: Item[] }
 
 const utf16 = (s: string) => Buffer.from(s, 'utf16le').swap16().toString('hex').toUpperCase()
 
@@ -41,7 +42,7 @@ export function makePdf(pages: PageSpec[]): Buffer {
       if ('rect' in it) return `${x} ${H - y - h} ${w} ${h} re ${it.fill ? 'f' : 'S'}`
       return `q ${w} 0 0 ${h} ${x} ${H - y - h} cm /I1 Do Q`
     })
-    add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}]${p.rotate ? ` /Rotate ${p.rotate}` : ''} /Resources << /Font << /F1 3 0 R >> /XObject << /I1 6 0 R >> >> /Contents ${first + i * 2 + 1} 0 R >>`)
+    add(p.broken ? '<< /Type /Pages /Parent 2 0 R /Count 1 /Kids /None >>' : `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}]${p.rotate ? ` /Rotate ${p.rotate}` : ''} /Resources << /Font << /F1 3 0 R >> /XObject << /I1 6 0 R >> >> /Contents ${first + i * 2 + 1} 0 R >>`)
     add(stream('', Buffer.from(ops.join('\n'), 'latin1')))
   }
   const out: Buffer[] = [Buffer.from('%PDF-1.7\n%\xE2\xE3\xCF\xD3\n', 'latin1')]
