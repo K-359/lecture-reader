@@ -9,7 +9,7 @@ import { speakSuperscripts, SUPERSCRIPT_CHARS } from './superscript'
 
 const SUBSCRIPT = '₀₁₂₃₄₅₆₇₈₉'
 /** 決まった置き換えでは読みにくい記号（式・不等号・矢印・指数など） */
-const HARD = new RegExp(`[=<>≦≧≤≥≠±×÷√∑Σ∫∞^→←⇒⇔₀₁₂₃₄₅₆₇₈₉${SUPERSCRIPT_CHARS}]|\\d\\s*[/*]\\s*\\d|\\d\\s*[+-]\\s*\\d`)
+const HARD = new RegExp(`[=<>≦≧≤≥≠±×÷√∑Σ∫∞^→←⇒⇔➡₀₁₂₃₄₅₆₇₈₉${SUPERSCRIPT_CHARS}]|\\d\\s*[/*]\\s*\\d|\\d\\s*[+-]\\s*\\d`)
 
 const SYMBOLS: [RegExp, string][] = [
   [/≠/g, ' ノットイコール '],
@@ -21,7 +21,9 @@ const SYMBOLS: [RegExp, string][] = [
   [/−/g, ' マイナス '], // 数式のマイナス記号（ハイフンではない）
   [/×/g, ' かける '],
   [/÷/g, ' 割る '],
-  [/[→⇒]/g, ' から '],
+  [/[→⇒➡]\ufe0f?/g, ' から '],
+  [/⚠\ufe0f?(?=\s*(?:注意|警告))/g, ' '],
+  [/⚠\ufe0f?/g, ' 注意、'],
   [/[∑Σ]/g, ' シグマ '],
   [/√/g, ' ルート '],
   [/∞/g, ' 無限大 '],
@@ -31,8 +33,14 @@ const SYMBOLS: [RegExp, string][] = [
   [/[>＞]/g, ' 大なり '],
 ]
 
-/** ① → 1 */
-const circled = (c: string) => c.charCodeAt(0) - '①'.charCodeAt(0) + 1
+/** 丸数字の並び（①〜⑳、❶〜❿、➀〜➉、➊〜➓）の、1 番目の文字と、いくつ続くか */
+const CIRCLED: [string, number][] = [['①', 20], ['❶', 10], ['➀', 10], ['➊', 10]]
+/** ① → 1、❶ → 1 */
+const circled = (c: string) => {
+  const at = (first: string) => c.charCodeAt(0) - first.charCodeAt(0)
+  const [first] = CIRCLED.find(([f, count]) => at(f) >= 0 && at(f) < count)!
+  return at(first) + 1
+}
 
 export function toSpeakable(text: string): string {
   return text
@@ -49,7 +57,7 @@ function proseToSpeakable(text: string): string {
   out = out.replace(/[₀-₉]/g, (c) => String(SUBSCRIPT.indexOf(c)))
   out = speakSuperscripts(out, letterName)
   // 行の頭の丸数字は項目の番号。「③3つの値」が「33つの値」と聞こえないよう、間を空けて読む
-  out = out.replace(/^\s*[①-⑳]\s*/, (m) => `${circled(m.trim())}、`).replace(/[①-⑳]/g, (c) => ` ${circled(c)} `)
+  out = out.replace(/^\s*[①-⑳❶-❿➀-➓]\s*/, (m) => `${circled(m.trim())}、`).replace(/[①-⑳❶-❿➀-➓]/g, (c) => ` ${circled(c)} `)
   for (const [re, word] of SYMBOLS) out = out.replace(re, word)
   return out.replace(/\s+/g, ' ').trim()
 }

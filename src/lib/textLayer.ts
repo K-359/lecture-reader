@@ -50,7 +50,7 @@ export type TextHit = {
 const CJK = /[　-ヿ㐀-鿿豈-﫿＀-￯]/
 const ASCII_WORD = /[A-Za-z0-9]/
 /** 行頭の箇条書きの印・番号 */
-const BULLET = /^\s*([•・●○◦▪■□◆◇▶►‣\-–*]|\d+[.)．、]|[①-⑳]|[(（]\d+[)）])\s*/
+const BULLET = /^\s*([•・●○◦▪■□◆◇▶►‣\-–*]|\d+[.)．、]|[①-⑳❶-❿➀-➓]|[(（]\d+[)）])\s*/
 const SYMBOL_BULLET = /^\s*[•・●○◦▪■□◆◇▶►‣\-–*]\s*/
 /**
  * 箇条書きの印が、文字の対応表にない記号（Wingdings など）で描かれていると、制御文字や私用領域の文字として取り出される。
@@ -114,6 +114,7 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
     })
   }
 
+  dropShadows(runs)
   attachRaised(runs)
 
   // 上から順、同じ高さなら左から順に並べ、ベースラインがそろっていて横に続いているものを1行にまとめる
@@ -173,6 +174,26 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
     if (broken) for (const l of lines) l.cut = FRAGMENT.test(l.text)
   }
   return result
+}
+
+/**
+ * 影や太字に見せるために、同じ文字を少しずらして重ねて書いてあるものを、1つにする（そのままだと同じ文を2回読む）。
+ * 細い1文字（「ll」など）を並べて書いてあるものまで消さないよう、横のずれは文字の幅の半分より小さいものだけにする
+ */
+function dropShadows(runs: Run[]) {
+  const kept = new Map<string, Run[]>()
+  const isShadow = (a: Run, b: Run) =>
+    Math.abs(a.size - b.size) < b.size * 0.05 &&
+    Math.abs(a.baseline - b.baseline) < b.size * 0.2 &&
+    Math.abs(a.box.left - b.box.left) < Math.min(b.size * 0.2, (b.box.right - b.box.left) * 0.5)
+  const rest = runs.filter((run) => {
+    const same = kept.get(run.str)
+    if (same?.some((k) => isShadow(run, k))) return false
+    if (same) same.push(run)
+    else kept.set(run.str, [run])
+    return true
+  })
+  runs.splice(0, runs.length, ...rest)
 }
 
 /** 段の間とみなす空白（文字の大きさに対する割合）。これより広く空いた所は、行にまとめる時点でもう分けてある */
@@ -347,10 +368,14 @@ function similarSize(a: Line, b: Line): boolean {
   return r > 0.8 && r < 1.25
 }
 
-/** 日本語の講義資料にふつう出てくる文字（英数字・記号・かな・漢字・全角文字など） */
+/**
+ * 日本語の講義資料にふつう出てくる文字（英数字・記号・かな・漢字・全角文字など）。
+ * 絵のような記号（U+2600〜27BF）は、文字化けした行にも「⚄」などが出てくるので、資料でよく使うもの（⚠ ❶ ➡ など）だけを入れる
+ */
 const COMMON_CHAR =
-  /[\x20-\x7e\u00a0-\u00ff\u2000-\u206f\u2100-\u214f\u2190-\u22ff\u2460-\u24ff\u2500-\u25ff\u2605\u2606\u2610-\u2612\u2713\u2714\u2716\u3000-\u30ff\u4e00-\u9fff\uff00-\uffef]/u
+  /[\x20-\x7e\u00a0-\u00ff\u2000-\u206f\u20a0-\u20bf\u2100-\u214f\u2190-\u22ff\u2308-\u230b\u2318\u2325\u23ce\u2460-\u24ff\u2500-\u25ff\u2605\u2606\u2610-\u2612\u261d-\u261f\u2665\u266a\u26a0\u26a1\u2705\u270f\u2713-\u2718\u274c\u2753\u2757\u2776-\u2794\u279c\u27a1\u27a2\u27f5-\u27fa\u2a7d\u2a7e\u2b05-\u2b07\u2b50\u{1f300}-\u{1faff}\u3000-\u30ff\u4e00-\u9fff\uff00-\uffef]/u
 const GREEK = /[\u0391-\u03a9\u03b1-\u03c9]/u
+const GREEK_RUN = /[\u0391-\u03a9\u03b1-\u03c9]{3}/u
 /** 小文字の英字だけの短い切れはし。文字が抜け落ちた跡のことがある（「count」→「nt」） */
 const FRAGMENT = /^[a-z][a-z ]{0,3}$/
 
@@ -370,10 +395,10 @@ const isShortWord = (text: string) => text.split(' ').every((w) => w.length === 
 /**
  * 文字化けしているか。対応表が壊れた PDF では「⚄ᡞ኱Ꮫ」「φϫιη」のように、
  * 講義資料にまず出てこない文字（エチオピア文字・康熙部首以外の拡張漢字・コプト文字など）が混ざる。
- * そういう文字が1つでもあれば化けているとみなす。ギリシャ文字は数式にも出てくるので、多いときだけ
+ * そういう文字が1つでもあれば化けているとみなす。ギリシャ文字は数式にも出てくるので（「μ = 0」）、3つ以上続いていて、多いときだけ
  */
 function looksGarbled(raw: string, cut = false): boolean {
-  const text = withoutSuperscripts(raw)
+  const text = withoutSuperscripts(raw).replace(/\p{Variation_Selector}/gu, '')
   const chars = [...text.replace(/\s/g, '')]
   if (chars.length === 0) return true
   if (text.includes('\ufffd')) return true
@@ -385,7 +410,7 @@ function looksGarbled(raw: string, cut = false): boolean {
     if (!GREEK.test(c)) return true
     greek++
   }
-  return greek / chars.length >= 0.15
+  return greek / chars.length >= 0.15 && GREEK_RUN.test(chars.join(''))
 }
 
 /** 「まとまり」: 行間が詰まっていて、同じくらいの文字の大きさで、次の箇条書きが始まるまでの行 */
