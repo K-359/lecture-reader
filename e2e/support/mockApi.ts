@@ -36,7 +36,8 @@ export const DEFAULTS: Record<string, Handler> = {
     return { delay: 100, chunks: [{ data: ndjson({ type: 'summary', ...s }) }, { wait: 100, data: ndjson({ type: 'done', ...s, steps: [{ text: 'くわしい説明の1文目です。', box: bbox }, { text: 'くわしい説明の2文目です。', box: null }] }) }] }
   },
   '/api/figures': { delay: 100, body: { figures: [], summary: 'ページの要点です。' } },
-  '/api/speech': (c) => ({ delay: 50, body: { speech: (c.body?.lines ?? []).map((l: any) => ({ text: l.text, speech: `読み方：${l.text}` })) } }),
+  // 式らしい行を 1 行ずつのまとまりにし、「読み方：」を付けて返す
+  '/api/math': (c) => ({ delay: 50, body: { items: (c.body?.lines ?? []).flatMap((l: any, i: number) => (l.formula ? [{ lines: [i], text: l.text, say: `読み方：${l.text}` }] : [])) } }),
   '/api/table': { delay: 100, body: { rows: [] } },
   '/api/stt': { delay: 50, body: { text: 'これは何ですか' } },
   '/api/ask': { delay: 50, chunks: [{ data: ndjson({ type: 'answer', text: '答えの1文目です。' }) }, { wait: 50, data: ndjson({ type: 'answer', text: '答えの2文目です。' }) }, { wait: 50, data: ndjson({ type: 'done', answer: '答えの1文目です。答えの2文目です。', box: null }) }] },

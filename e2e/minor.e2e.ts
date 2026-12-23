@@ -58,7 +58,7 @@ test('影のために重ねた見出しを、1 回だけ読む', async ({ app })
 
 test('€・❶・⚠・短い式の μ がある行を、文字化けとみなさずに読む', async ({ app }) => {
   await quick(app)
-  app.api.set('/api/speech', { body: { speech: [] } })
+  app.api.set('/api/math', { body: { items: [] } })
   await app.open(makePdf([{ items: [title('記号の話'), t('値段は€100です。', 60, 130), t('❶入力を読む', 60, 190), t('❷合計を出す', 60, 228), t('⚠ 電源を切らないこと', 60, 330), t('μ = 0', 60, 430)] }]))
   const at = (y: number) => said(app, () => app.press(0.08, (y + 14) / 540))
   const euro = await at(130)
@@ -69,7 +69,7 @@ test('€・❶・⚠・短い式の μ がある行を、文字化けとみな�
   expect.soft(euro.text).toContain('€100')
   expect.soft(two.text).toBe('2、合計を出す')
   expect.soft(warn.text).toMatch(/^注意、\s*電源を切らないこと$/)
-  expect.soft(mu.text).toBe('μ イコール 0')
+  expect.soft(mu.text).toBe('ミュー イコール 0')
 })
 
 test('文字化けした行は、今まで通り AI で書き起こす', async ({ app }) => {
@@ -113,7 +113,7 @@ test('質問の答えに残った記号を、読み方に直して読む', async
 test('AI が断ったときの空の結果は覚えず、開き直したら聞き直す', async ({ app }) => {
   await quick(app)
   app.api.set('/api/figures', { body: { figures: [], summary: '' } })
-  app.api.set('/api/speech', { body: { speech: [] } })
+  app.api.set('/api/math', { body: { items: [] } })
   const file = pdfs.math()
   const read = async () => {
     for (const s of ['平均の求め方', '35', '式のない行']) {
@@ -127,7 +127,7 @@ test('AI が断ったときの空の結果は覚えず、開き直したら聞�
   await app.open(file, 'm.pdf')
   await read()
   expect(app.api.of('/api/figures'), '開いている間は 1 回だけ').toHaveLength(1)
-  expect(app.api.of('/api/speech')).toHaveLength(1)
+  expect(app.api.of('/api/math')).toHaveLength(1)
   app.api.set('/api/figures', { body: { figures: [], summary: '要点です。' } })
   await app.page.reload()
   await quick(app)
@@ -135,7 +135,7 @@ test('AI が断ったときの空の結果は覚えず、開き直したら聞�
   await app.next()
   await app.waitHeard('平均の求め方')
   await expect.poll(() => app.api.of('/api/figures').length).toBe(2)
-  await expect.poll(() => app.api.of('/api/speech').length).toBe(2)
+  await expect.poll(() => app.api.of('/api/math').length).toBe(2)
 })
 
 // ---------- 場所を見失う ----------

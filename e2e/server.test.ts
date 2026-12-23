@@ -3,7 +3,7 @@ import { test } from 'node:test'
 
 // サーバーだけの確認。npx tsx --test --test-force-exit e2e/server.test.ts
 process.env.ANTHROPIC_API_KEY = 'test'
-const { app } = await import('../server/app.ts')
+const { app, withoutRemarks } = await import('../server/app.ts')
 
 const img = { pageImage: 'aaaa', detailImage: 'aaaa', pageWidth: 1000, pageHeight: 600 }
 
@@ -73,4 +73,9 @@ test('公開版: ログインの公開鍵を取れなかっただけなら、ロ
   assert.equal((await call({})).status, 403)
   assert.equal((await call({ 'Cf-Access-Jwt-Assertion': 'abc' })).status, 403)
   assert.equal((await call({ 'Cf-Access-Jwt-Assertion': token })).status, 403)
+})
+
+test('書き起こしに混ざった、AI の断り書き（赤い四角のこと）を除く', () => {
+  assert.equal(withoutRemarks('見出しは赤い四角の外にあるため、含めません。\n合計を求める。'), '合計を求める。')
+  assert.equal(withoutRemarks('赤い玉を取り出す確率を求める。'), '赤い玉を取り出す確率を求める。')
 })

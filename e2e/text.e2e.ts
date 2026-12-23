@@ -26,7 +26,7 @@ test.beforeEach(async ({ app }) => {
 })
 
 test('上付きの文字（²）を「2乗」と読む', async ({ app }) => {
-  app.api.set('/api/speech', { body: { speech: [] } }) // AI が答えないとき。決まった置き換えで読むはず
+  app.api.set('/api/math', { body: { items: [] } }) // AI が答えないとき。決まった置き換えで読むはず
   await app.open(makePdf([{ items: [title('計算量の話'), t('計算量はn²です。', 60, 200)] }]))
   expect((await said(app, () => app.press(0.15, 0.4))).text).toMatch(/[2二]乗/)
 })
