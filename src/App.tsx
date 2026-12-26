@@ -14,6 +14,7 @@ import {
 import { pageHasMath, pageMath, pageMathIfReady, readRegion } from './lib/pageMath'
 import { showMarked } from './lib/mathText'
 import { gistFor, isSaid, pageGists } from './lib/gists'
+import { lectureNow, prepareLecture } from './lib/lectures'
 import { startRecording, toWav16k, transcribe, type Recording } from './lib/voiceInput'
 import { LOGIN_OK_EVENT, LOGIN_REQUIRED_EVENT, messageOf } from './lib/apiFetch'
 import { captureAround, capturePage, captureRegion } from './lib/capture'
@@ -59,7 +60,7 @@ type Status =
   | { kind: 'reading' }
   | { kind: 'speaking' }
 
-type Source = 'pdf' | 'ai' | 'figure' | 'overview' | 'answer' | 'table'
+type Source = 'pdf' | 'ai' | 'figure' | 'overview' | 'answer' | 'table' | 'lecture'
 
 /** 説明した図。同じ図をもう一度押すか「くわしく」で steps（くわしい説明）を読む */
 type Figure = {
@@ -91,6 +92,10 @@ const MATH_PREFETCH_MS = 600
 const STEP_MATH_WAIT_MS = 8000
 /** 式を意味で読む文ができるのを待つ時間。間に合わなければ、記号どおりに読む */
 const GIST_WAIT_MS = 6000
+/** ページを通して読むとき、話の最初の文が届くのをこれ以上は待たない（届かなければ、書いてある順に読む） */
+const LECTURE_WAIT_MS = 15_000
+/** 話している間に、何ページ先の話まで作っておくか */
+const LECTURES_AHEAD = 2
 /** 題のないページで、読み始める前に、読む順が分かるのを待つ時間 */
 const START_WAIT_MS = 2500
 
@@ -126,6 +131,27 @@ type PendingExplanation = { summary: Promise<ExplainSummary>; full: Promise<Expl
 /** 先読みした図の説明を探すための名前（PDF・ページ・範囲） */
 function figureKey(docId: string | null, page: number, b: Box): string {
   return `${docId}:${page}:${[b.left, b.top, b.right, b.bottom].map((v) => v.toFixed(4)).join(',')}`
+}
+
+/** 講義が最後まで（count を渡せば、その数の文まで）書けるのを待つ */
+const lectureWritten = (live: LiveSteps, count = Infinity) =>
+  new Promise<void>((resolve) =>
+    live.watch(() => {
+      if (live.state === 'writing' && live.steps.length < count) return true
+      resolve()
+      return false
+    }),
+  )
+
+/** 押した場所の話をしている、一番狭い範囲の文の番号。なければ、その場所より下の話をしている最初の文。それもなければ -1 */
+function talkAt(steps: ExplainStep[], at: Box): number {
+  const [x, y] = [(at.left + at.right) / 2, (at.top + at.bottom) / 2]
+  const size = (b: Box) => (b.right - b.left) * (b.bottom - b.top)
+  let best = -1
+  steps.forEach((st, i) => {
+    if (st.box && inside(st.box, x, y) && (best < 0 || size(st.box) < size(steps[best].box!))) best = i
+  })
+  return best >= 0 ? best : steps.findIndex((st) => st.box && st.box.top >= y)
 }
 
 /** 画面の座標が、ページの中のどこか（0〜1。ページの外なら縁） */
@@ -446,6 +472,15 @@ export default function App() {
    * overviewAfter: 題のないページで、最初のまとまりのあとに要点を言うことにしたときの、そのまとまりの範囲
    */
   const readRef = useRef<{ pageNumber: number; parts: Set<string>; steps: number; overviewAfter?: Box } | null>(null)
+  /**
+   * ページを通して読むときに話している講義。index は今（最後に）話した文の番号。
+   * paused: その文の途中で止めた（次の ▼ で、同じ文から話し直す）
+   */
+  const lectureRef = useRef<{ pageNumber: number; live: LiveSteps; index: number; paused: boolean } | null>(null)
+  /** 講義を話している声の番号（speakGenRef と同じなら、今話している） */
+  const lectureVoiceRef = useRef(-1)
+  /** 講義を作れなかったページ。書いてある順に読む（ページを移ったら忘れて、作り直してみる） */
+  const noLectureRef = useRef(new Set<number>())
   /** すぐ前に、意味で読んだ文か要点。次のまとまりが同じ中身なら、通して読むときは飛ばす */
   const saidRef = useRef('')
   /** ↓↑を続けて押したとき、前の押下の位置が決まってから次を決める */
@@ -596,6 +631,7 @@ export default function App() {
   }, [])
 
   const stop = useCallback(() => {
+    if (lectureRef.current && voiceOnRef.current && lectureVoiceRef.current === speakGenRef.current) lectureRef.current.paused = true
     dropSteps()
     cancelRecording()
     silence()
@@ -619,6 +655,8 @@ export default function App() {
       // 開くのを待つ間に、前の PDF で始めたものも止める。読む場所と質問のやり取りは PDF ごとのものなので忘れる
       stop()
       cursorRef.current = null
+      lectureRef.current = null
+      noLectureRef.current.clear()
       askHistoryRef.current = { pageNumber: 0, turns: [] }
       heardTextRef.current = ''
       centerRef.current = null
@@ -720,14 +758,14 @@ export default function App() {
       void pageHasMath(page).then((has) => {
         if (has) void pageMath(page, docId, page.pageNumber)
       })
-      // ページを通して読むなら、読む順と、式を意味で読む文も用意しておく
-      if (autoReadRef.current) {
+      // ページを通して読むなら、このページの話を作っておく（図の範囲は、押した所を読むときに使う）
+      if (autoRead && doc) {
         void pageFigures(page, docId, page.pageNumber)
-        void pageGists(page, docId, page.pageNumber)
+        prepareLecture(doc, docId, page.pageNumber)
       }
     }, MATH_PREFETCH_MS)
     return () => clearTimeout(timer)
-  }, [page, docId, flipping])
+  }, [page, doc, docId, flipping, autoRead])
 
   // ページを描く。100% のときはページ全体が表示領域にちょうど収まる大きさ。画素数は画面の解像度に合わせる
   const aspect = shownAspect ?? 1.414
@@ -831,7 +869,8 @@ export default function App() {
     }
     // 続けて次を読むときは、then() が先に「読み取り中」にするので、引きに戻らずに次の場所を待つ
     then?.()
-    setStatus((s) => (s.kind === 'speaking' ? { kind: 'idle' } : s))
+    // then() がもう次の声（先に届いていた、くわしい説明など）を始めていたら、「読み上げ中」のままにする（「止める」を押せるように）
+    if (gen === speakGenRef.current) setStatus((s) => (s.kind === 'speaking' ? { kind: 'idle' } : s))
   }, [])
 
   /**
@@ -1543,7 +1582,9 @@ export default function App() {
       // 直前まで読んでいた場所（同じページのとき）。要点（ページの外）は場所がないので使わない
       const { items } = await contentNow(p, n)
       const cur = cursorRef.current
-      const item = cur && cur.pageNumber === n && cur.box.left >= 0 ? items[locate(items, cur.box)] : undefined
+      const placed = cur && cur.pageNumber === n && cur.box.left >= 0
+      // 講義の途中なら、今話していた所。書いてあるもののまとまりとは、範囲が合わない
+      const item = !placed ? undefined : lectureRef.current ? (cur.box.right > cur.box.left ? { box: cur.box } : undefined) : items[locate(items, cur.box)]
       const images = item ? await captureRegion(p, item.box) : await capturePage(p)
       const history = askHistoryRef.current.pageNumber === n ? askHistoryRef.current.turns : []
       const res = await askAbout(
@@ -1744,9 +1785,11 @@ export default function App() {
   /** 順に読む場所を覚える。ページを通して読むときは、そのページの図の範囲を今のうちに聞いておく */
   const setCursor = (n: number, box: Box) => {
     cursorRef.current = { pageNumber: n, box }
+    lectureRef.current = null
     readRef.current = null
     heardTextRef.current = ''
-    if (autoReadRef.current && doc) {
+    if (autoReadRef.current && doc && !noLectureRef.current.has(n)) prepareLecture(doc, docId, n)
+    else if (autoReadRef.current && doc) {
       void getPage(doc, n)
         .then((p) => prefetchExplanations(p, n))
         .catch(() => undefined)
@@ -1756,12 +1799,143 @@ export default function App() {
   const sayNothingToRead = (dir: 1 | -1, prefix = '') =>
     announce(`${prefix}このページは順に読めません。読みたい場所を押すか、もう一度${dir === 1 ? '「次」で次' : '「前」で前'}のページへ進んでください。`)
 
+  // ---------- ページを通して読む（1ページを1本の講義として話す） ----------
+
+  /** live の from 番目の文から、ページの終わりまで続けて話す。書けた文から話し始め、話している文を画面の下に出す */
+  const sayLecture = (n: number, live: LiveSteps, from: number, prefix: string, startedAt = performance.now()) => {
+    begin()
+    const gen = ++speakGenRef.current
+    lectureVoiceRef.current = gen
+    const at = { pageNumber: n, live, index: from, paused: false }
+    lectureRef.current = at
+    readRef.current = null
+    voiceOnRef.current = true
+    setMarker(null)
+    setFigure(null)
+    setSelection(null)
+    setStatus({ kind: 'speaking' })
+    setVoiceNotice('')
+    setResult({ source: 'lecture', ms: performance.now() - startedAt })
+    let starts: number[] = []
+    let shown = -1
+    const show = (i: number) => {
+      const step = live.steps[i]
+      if (!step || shown === i) return
+      shown = at.index = i
+      cursorRef.current = { pageNumber: n, box: step.box ?? NOWHERE }
+      setHighlights(step.box ? [step.box] : [])
+      setFocus(step.box)
+      showText(step.text)
+    }
+    const feed = speakStream({
+      engine,
+      rate,
+      speaker: currentSpeaker,
+      azureVoice,
+      onStart: () => setVoiceMs(performance.now() - startedAt),
+      onProgress: (offset) => {
+        let i = 0
+        while (i + 1 < starts.length && starts[i + 1] <= offset) i++
+        show(from + i)
+      },
+      onEnd: () =>
+        voiceEnded(gen, () => {
+          setHighlights([])
+          if (live.state === 'failed') report(live.problem || 'このページの話を、最後まで作れませんでした。')
+          else announce('このページはここまでです。')
+        }),
+      onFallback: (message) => setVoiceNotice(`${message}（ブラウザの声で読みます）`),
+      onNotice: setVoiceNotice,
+    })
+    live.watch(() => {
+      if (gen !== speakGenRef.current) return false
+      const steps = live.steps.slice(from).map((st, i) => ({ ...st, text: (i === 0 ? prefix : '') + (/[。！？!?]\s*$/.test(st.text) ? st.text : `${st.text}。`) }))
+      const all = joinSegments(steps)
+      starts = all.starts
+      // 声が出る前から、最初の場所へ寄り始める
+      if (steps.length > 0 && shown < 0) show(from)
+      if (live.state === 'writing') feed.update(all.joined)
+      else feed.end(all.joined)
+      return live.state === 'writing'
+    })
+    // 読んでいる間に、先のページの話を作っておく。短いページのあとでも間に合うよう 2 ページ先まで（それより先は、勝手に頼まない）
+    if (doc) for (let k = 1; k <= LECTURES_AHEAD; k++) prepareLecture(doc, docId, n + k)
+  }
+
+  /**
+   * n ページ目の講義を始める。from: 何番目の文からか、押した場所（その場所の話をしている文から）。
+   * 講義を作れなければ false（呼んだ側で、書いてある順に読む）。取りやめになったときは、することがないので true
+   */
+  const startLecture = async (n: number, from: number | Box, turned: boolean, alive: () => boolean): Promise<boolean> => {
+    if (!doc || noLectureRef.current.has(n)) return false
+    const gen = speakGenRef.current
+    const startedAt = performance.now()
+    setStatus({ kind: 'reading' })
+    const live = await lectureNow(doc, docId, n, LECTURE_WAIT_MS)
+    if (gen !== speakGenRef.current || !alive()) return true
+    if (!live) {
+      noLectureRef.current.add(n)
+      return false
+    }
+    if (typeof from !== 'number') await lectureWritten(live)
+    if (gen !== speakGenRef.current || !alive()) return true
+    const index = typeof from === 'number' ? from : talkAt(live.steps, from)
+    if (index < 0) {
+      announce('このページはここまでです。')
+      return true
+    }
+    if (turned) {
+      pageNumberRef.current = n
+      setPageNumber(n)
+    }
+    sayLecture(n, live, index, turned ? `${n}ページ目です。` : '', startedAt)
+    return true
+  }
+
+  /** ページを通して読むときの ▼▲。講義の次（前）の文から続ける。講義で読まないページなら false */
+  const lectureStep = async (dir: 1 | -1, samePage: boolean, alive: () => boolean): Promise<boolean> => {
+    if (!doc) return false
+    const at = lectureRef.current
+    const cur = cursorRef.current
+    const n = at?.pageNumber ?? cur?.pageNumber ?? pageNumberRef.current
+    if (noLectureRef.current.has(n)) return false
+    if (samePage && n !== pageNumberRef.current) return true
+    if (!at) return startLecture(n, cur && cur.box !== NOWHERE ? cur.box : 0, false, alive)
+    let index = at.index + (at.paused && dir === 1 ? 0 : dir)
+    if (index >= at.live.steps.length && at.live.state === 'writing') {
+      const gen = speakGenRef.current
+      setStatus({ kind: 'reading' })
+      await lectureWritten(at.live, index + 1)
+      if (gen !== speakGenRef.current || !alive()) return true
+    }
+    if (index >= 0 && index < at.live.steps.length) {
+      sayLecture(n, at.live, index, '')
+      return true
+    }
+    // 話し終わっていれば次のページへ、最初の文より前なら前のページの始めへ
+    const next = n + dir
+    index = 0
+    if (next < 1 || next > doc.numPages) {
+      announce(dir === 1 ? '最後のページの終わりです。' : '最初のページの始めです。')
+      return true
+    }
+    if (await startLecture(next, index, true, alive)) return true
+    // 次のページの講義を作れなかった。そのページを、書いてある順に読む
+    lectureRef.current = null
+    cursorRef.current = null
+    pageNumberRef.current = next
+    setPageNumber(next)
+    return false
+  }
+
   /**
    * samePage: ページを通して読むときの「次」。ページの終わりで止まり、次のページへは進まない。
    * alive: 押したあとに止めたり、別の所を押したりしていないか。取りやめになっていたら、何も変えずに終わる
    */
   const stepNow = async (dir: 1 | -1, samePage: boolean, alive: () => boolean) => {
     if (!doc || !alive()) return
+    if (autoReadRef.current && (await lectureStep(dir, samePage, alive))) return
+    if (!alive()) return
     const cur = cursorRef.current
     if (samePage && (!cur || cur.pageNumber !== pageNumberRef.current)) return
     let n = cur?.pageNumber ?? pageNumberRef.current
@@ -1826,6 +2000,8 @@ export default function App() {
         announce(dir === 1 ? '最後のページの終わりです。' : '最初のページの始めです。')
         return
       }
+      if (autoReadRef.current && (await startLecture(n, 0, true, alive))) return
+      if (!alive()) return
       p = await getPage(doc, n).catch(() => null)
       got = p ? await itemsOf(p, n, false, alive) : { items: [], tables: [] }
       if (!got || !alive()) return
@@ -2362,6 +2538,8 @@ export default function App() {
       stop()
       followStopRef.current?.()
       cursorRef.current = null
+      lectureRef.current = null
+      noLectureRef.current.clear()
       setMarker(null)
       setHighlights([])
       setFigure(null)
@@ -2501,7 +2679,7 @@ export default function App() {
               type="button"
               className={`btn toggle ${autoRead ? 'on' : ''}`}
               aria-pressed={autoRead}
-              title="1つ読み終えたら、このページの終わりまで止まらずに次を読みます（次のページへは進みません）"
+              title="▼ 次 で、このページ全体を先生の話のように続けて説明します（次のページへは進みません）。押した所は、書いてある通りに読みます"
               onClick={() => setAutoRead((on) => !on)}
             >
               ページを通して読む
@@ -2512,7 +2690,7 @@ export default function App() {
               type="button"
               className={`btn toggle ${autoDetail ? 'on' : ''}`}
               aria-pressed={autoDetail}
-              title="ページを通して読むとき、図は「ひとこと」のあと「くわしく」まで読んでから次へ進みます"
+              title="図を押したとき、「ひとこと」のあと「くわしく」まで読んでから次へ進みます"
               onClick={() => setAutoDetail((on) => !on)}
             >
               図はくわしく読む
@@ -2781,7 +2959,9 @@ export default function App() {
                         ? '質問への答え'
                         : result.source === 'table'
                           ? '表の行'
-                          : 'AIで読み取り'}・{(result.ms / 1000).toFixed(1)}秒
+                          : result.source === 'lecture'
+                            ? 'ページの話'
+                            : 'AIで読み取り'}・{(result.ms / 1000).toFixed(1)}秒
                 {voiceMs !== null && `／声まで ${(voiceMs / 1000).toFixed(1)}秒`}
               </span>
             )}

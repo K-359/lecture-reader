@@ -7,7 +7,7 @@
  * PDF は中身のハッシュ（SHA-256）で見分ける。名前を変えても同じ PDF なら同じものとして扱う。
  * 保存に失敗しても（容量がいっぱい・プライベートブラウズなど）、アプリはそのまま使えるようにする。
  */
-import type { Explanation, MathItem, PageInfo, TableRow } from './api'
+import type { Explanation, ExplainStep, MathItem, PageInfo, TableRow } from './api'
 
 /** 覚えておく PDF の数。古いものから消す */
 const MAX_FILES = 5
@@ -19,8 +19,9 @@ const MAX_EXPLANATIONS_PER_PAGE = 20
  * 2: 式を LaTeX で書き起こすようにした
  * 3: 読む順と題を、図の範囲と一緒に答えさせるようにした。図の説明の作り方も変えた
  * 4: 意味で読む文を、読む順で分けたまとまりごとに作るようにした。行の取り出し方も変わったので、行の範囲で覚えた答えは使えない
+ * 5: 図の説明を、他人事の報告ではなく、作った講師が教える話し方に直した
  */
-const GENERATION = 'v4'
+const GENERATION = 'v5'
 const pageKey = (id: string, page: number) => `${id}:${GENERATION}:${page}`
 
 export type RecentFile = { id: string; name: string; page: number; openedAt: number }
@@ -281,5 +282,25 @@ export async function rememberTableRows(id: string, page: number, key: string, r
     await done((await store('explanations', 'readwrite')).put({ key: `${pageKey(id, page)}:table:${key}`, rows } satisfies TableRecord))
   } catch (e) {
     console.warn('表の行を端末に覚えられませんでした', e)
+  }
+}
+
+type LectureRecord = { key: string; steps: ExplainStep[] }
+
+/** ページを通して読むときの講義（lectures.ts）。まだ作っていなければ null */
+export async function savedLecture(id: string, page: number): Promise<ExplainStep[] | null> {
+  try {
+    const rec = (await done((await store('explanations', 'readonly')).get(`${pageKey(id, page)}:lecture`))) as LectureRecord | undefined
+    return rec?.steps.length ? rec.steps : null
+  } catch {
+    return null
+  }
+}
+
+export async function rememberLecture(id: string, page: number, steps: ExplainStep[]): Promise<void> {
+  try {
+    await done((await store('explanations', 'readwrite')).put({ key: `${pageKey(id, page)}:lecture`, steps } satisfies LectureRecord))
+  } catch (e) {
+    console.warn('ページの話を端末に覚えられませんでした', e)
   }
 }

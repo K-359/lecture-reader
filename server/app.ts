@@ -38,6 +38,13 @@ import {
   type ReadUnit,
   isTicks,
   timeTable,
+  LECTURE_CHECK,
+  LECTURE_TIME_TABLE,
+  hasTimeTable,
+  lectureSchema,
+  LECTURE_SYSTEM_PROMPT,
+  type LectureFormula,
+  buildLecturePrompt,
 } from './prompt.ts'
 import {
   AzureUnavailableError,
@@ -527,7 +534,8 @@ export function untold(words: PageLine[], told: string): Step[] {
     right: Math.max(...left.map((w) => w.right)),
     bottom: Math.max(...left.map((w) => w.bottom)),
   }
-  return [{ text: `図の中には、ほかに、${left.map((w) => `「${w.text.replace(/^\s*[•・]\s*/, '').replace(/[。.．]\s*$/, '')}」`).join('、')}とあります。`, box }]
+  // 他人の資料を読み上げるような「〜とあります」は付けず、講師の補足として、その文をそのまま言う
+  return [{ text: `補足です。${left.map((w) => `${w.text.replace(/^\s*[•・]\s*/, '').replace(/[。.．]\s*$/, '')}。`).join('')}`, box }]
 }
 
 /** 選んだ範囲に描き足した四角のことを言っている、文の頭の言葉（「赤枠の中は、」）。続きは使える。「赤い四角は、」だけなら、図の中の赤い四角のこともあるので外さない */
@@ -1364,4 +1372,120 @@ app.post('/api/table', async (c) => {
     if (c.req.raw.signal.aborted) return c.body(null, 204)
     return c.json(...apiErrorResponse('table', error))
   }
+})
+
+// ---------- ページを通して読む（1ページを1本の講義として話す） ----------
+
+/** 講義の 1 文。lines は話している行の番号（0 から）、box は行では表せない場所（図の中など） */
+type Talk = { text: string; lines: number[]; box: Box | null }
+
+/**
+ * 講義の文を、アプリが正しく声にできる書き方にそろえる。
+ * 「||p||」は「または」、$ の外の「w^t」は「t乗」と読まれてしまう
+ */
+export function sayable(text: string): string {
+  return text
+    .replace(/\|\|([^|\s]{1,12})\|\|/g, '$1 の長さ')
+    .replace(/½/g, '1/2')
+    .split('$')
+    .map((part, i) => (i % 2 ? part : part.replace(/(?<![\w\\^])([A-Za-z](?:_\w)?)\^[tT](?![\w(])/g, '$$$1^\\top$$')))
+    .join('$')
+}
+
+export function toTalk(raw: unknown[], size: ImageSize, count: number): Talk[] {
+  return raw.flatMap((r) => {
+    const o = r as Record<string, unknown> | null
+    const text = typeof o?.text === 'string' ? plainSymbols(sayable(o.text.trim())) : ''
+    return text ? [{ text, lines: lineNumbers(o?.lines, count), box: toBox(o?.box, size) }] : []
+  })
+}
+
+function lectureFormulas(raw: unknown, count: number): LectureFormula[] {
+  if (!Array.isArray(raw)) return []
+  return raw.slice(0, 100).flatMap((f: unknown) => {
+    const o = f as Record<string, unknown> | null
+    const lines = Array.isArray(o?.lines) ? o.lines.filter((n): n is number => Number.isInteger(n) && n >= 0 && n < count) : []
+    return typeof o?.text === 'string' && lines.length > 0 ? [{ lines, text: o.text.slice(0, 1500) }] : []
+  })
+}
+
+/**
+ * ページ全体を、1 人の講師が続けて話す 1 本の講義にする。返事は 1 行 1 つの JSON（NDJSON）で、書けた文から順に送る。
+ * - {"type":"talk", text, lines, box}: 1〜2 文と、話している場所
+ * - {"type":"done"}: 最後まで書けた / {"type":"error", error}: 途中で失敗した
+ * careful: 先に作っておくとき。よく考えてから書かせる（正しく、抜けも少ないが、最初の文まで 8 秒ほどかかる）。
+ * そうでなければ、すぐ書かせる（最初の文まで 2 秒ほど）
+ */
+app.post('/api/lecture', async (c) => {
+  const b = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+  if (!b || typeof b.pageImage !== 'string' || !isSize(b.pageWidth) || !isSize(b.pageHeight)) {
+    return c.json({ error: 'リクエストの形式が正しくありません。' }, 400)
+  }
+  const size = { width: b.pageWidth, height: b.pageHeight }
+  const lines = pageLines(b.lines)
+  const formulas = lectureFormulas(b.formulas, lines.length)
+  const before = typeof b.before === 'string' ? b.before.slice(0, 2500) : ''
+  const careful = b.careful === true
+  const startedAt = Date.now()
+  const stop = new AbortController()
+  c.req.raw.signal.addEventListener('abort', () => stop.abort(), { once: true })
+  const ms = client().messages.stream(
+    {
+      model: model(),
+      max_tokens: careful ? 32000 : 8000,
+      thinking: careful || thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
+      output_config: { effort: 'medium', format: { type: 'json_schema', schema: lectureSchema(!careful) } },
+      system: careful ? LECTURE_SYSTEM_PROMPT : LECTURE_SYSTEM_PROMPT + LECTURE_CHECK,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            imageBlock(b.pageImage),
+            { type: 'text', text: buildLecturePrompt(size, lines, formulas, before) + (!careful && hasTimeTable(lines) ? LECTURE_TIME_TABLE : '') },
+          ],
+        },
+      ],
+    },
+    { signal: stop.signal, timeout: AI_LONG_TIMEOUT_MS },
+  )
+  let written: Talk[] = []
+  let firstMs = 0
+  let onTalk: () => void = () => undefined
+  ms.on('text', (_delta, snapshot) => {
+    const talk = toTalk(finishedItems(snapshot, 'talk'), size, lines.length)
+    if (talk.length <= written.length) return
+    firstMs ||= Date.now() - startedAt
+    written = talk
+    onTalk()
+  })
+
+  c.header('Content-Type', 'application/x-ndjson; charset=utf-8')
+  c.header('Cache-Control', 'no-store')
+  return stream(c, async (out) => {
+    out.onAbort(() => stop.abort())
+    const send = (obj: object) => out.write(`${JSON.stringify(obj)}\n`)
+    let sent = 0
+    let sending = Promise.resolve()
+    onTalk = () => {
+      for (; sent < written.length; sent++) {
+        const talk = written[sent]
+        sending = sending.then(() => send({ type: 'talk', ...talk })).then(() => undefined)
+      }
+    }
+    onTalk()
+    try {
+      const response = await ms.finalMessage()
+      await sending
+      console.log(
+        `[lecture] talk1 ${firstMs}ms / done ${Date.now() - startedAt}ms ${written.length}文 ${careful ? '先に' : 'すぐ'} model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
+      )
+      // 断られた・途中で切れた（max_tokens）ときは、最後まで話せたことにしない
+      if (response.stop_reason !== 'end_turn' || written.length === 0) await send({ type: 'error', error: 'このページの話を、最後まで作れませんでした。' })
+      else await send({ type: 'done' })
+    } catch (error) {
+      if (stop.signal.aborted) return
+      await sending
+      await send({ type: 'error', error: apiErrorResponse('lecture', error)[0].error })
+    }
+  })
 })

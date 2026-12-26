@@ -265,3 +265,53 @@ export async function findTableRows(images: CapturedImages, signal?: AbortSignal
   if (!res.ok || !Array.isArray(data.rows)) throw new Error(data.error ?? '表を読めませんでした。')
   return data.rows.map((row) => ({ ...row, text: markMath(row.text) }))
 }
+
+/** 先に作る講義は、難しいページでは 1 分を超えることがある（待っている人はいないので、長く待つ） */
+const CAREFUL_TIMEOUT_MS = 120_000
+
+/** ページを通して読むときの講義を作ってもらう。1〜2 文書けるたびに onTalk を呼び、最後まで書けたら終わる */
+export async function lectureAt(
+  req: PageImage & { before: string; careful: boolean },
+  lines: PageLine[],
+  formulas: { lines: number[]; text: string }[],
+  onTalk: (step: ExplainStep) => void,
+): Promise<void> {
+  const res = await apiFetch('/api/lecture', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...req, lines: sendLines(lines), formulas }),
+    signal: req.careful ? withTimeout(undefined, CAREFUL_TIMEOUT_MS) : withTimeout(undefined),
+  })
+  if (!res.ok || !res.body) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string }
+    throw new Error(data.error ?? 'このページの話を作れませんでした。')
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (value) buffer += value
+    let nl: number
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, nl).trim()
+      buffer = buffer.slice(nl + 1)
+      if (!line) continue
+      const msg = JSON.parse(line) as { type: 'talk'; text: string; lines: number[]; box: Box | null } | { type: 'done' } | { type: 'error'; error: string }
+      if (msg.type === 'talk') onTalk({ text: markAll(msg.text), box: areaOf(msg.lines.flatMap((n) => (lines[n] ? [lines[n].box] : [])), msg.box) })
+      else if (msg.type === 'done') return
+      else throw new Error(msg.error)
+    }
+    if (done) throw new Error('このページの話を作れませんでした。')
+  }
+}
+
+/** 話している場所。行が分かっていれば、その行を全部囲む（AI の答えた範囲より正確）。なければ AI の答えた範囲 */
+function areaOf(boxes: Box[], box: Box | null): Box | null {
+  if (boxes.length === 0) return box
+  return {
+    left: Math.min(...boxes.map((b) => b.left)),
+    top: Math.min(...boxes.map((b) => b.top)),
+    right: Math.max(...boxes.map((b) => b.right)),
+    bottom: Math.max(...boxes.map((b) => b.bottom)),
+  }
+}
