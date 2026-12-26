@@ -63,9 +63,9 @@ test('AI の返事で化けた \\frac と、$ の付け忘れを直す。文の�
   expect.soft((await convert(app, '$\frac{1}{4}$')).say).toContain('4分の1')
   expect.soft((await convert(app, '$ageq b$')).show).toBe('a ≥ b')
   expect.soft((await convert(app, 'a_i を求める')).say).toMatch(/^エー アイ を求める/)
-  // 確率の縦棒と、文の中の大文字・小文字
+  // 条件付き確率と、文の中の大文字・小文字
   const given = await app.page.evaluate(async () => (await import('/src/lib/speechText.ts' as string)).toSpeakable('P(赤|青)の値') as string)
-  expect.soft(given).toMatch(/赤 縦棒 青/)
+  expect.soft(given).toBe('青のときの赤の確率の値')
   const cases = await app.page.evaluate(async () => {
     const { markBareMath, markMath } = await import('/src/lib/mathText.ts' as string)
     return (await import('/src/lib/speechText.ts' as string)).toSpeakable(markBareMath(markMath('値をy[k]、変数をY[k]とする'))) as string

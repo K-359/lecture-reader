@@ -38,6 +38,7 @@ export const DEFAULTS: Record<string, Handler> = {
   '/api/figures': { delay: 100, body: { figures: [], summary: 'ページの要点です。' } },
   // 式らしい行を 1 行ずつのまとまりにし、「読み方：」を付けて返す
   '/api/math': (c) => ({ delay: 50, body: { items: (c.body?.lines ?? []).flatMap((l: any, i: number) => (l.formula ? [{ lines: [i], text: l.text, say: `読み方：${l.text}` }] : [])) } }),
+  '/api/gist': (c) => ({ delay: 30, body: { says: (c.body?.items ?? []).map(() => '') } }),
   '/api/table': { delay: 100, body: { rows: [] } },
   '/api/stt': { delay: 50, body: { text: 'これは何ですか' } },
   '/api/ask': { delay: 50, chunks: [{ data: ndjson({ type: 'answer', text: '答えの1文目です。' }) }, { wait: 50, data: ndjson({ type: 'answer', text: '答えの2文目です。' }) }, { wait: 50, data: ndjson({ type: 'done', answer: '答えの1文目です。答えの2文目です。', box: null }) }] },

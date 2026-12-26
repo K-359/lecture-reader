@@ -104,8 +104,8 @@ test('質問の答えに残った記号を、読み方に直して読む', async
     await app.waitHeard('答えです。')
     await app.waitQuiet()
     const text = (await app.heardText()).replaceAll('｜', '')
-    expect.soft(text, voice).toContain('3 かける 4です。')
-    expect.soft(text, voice).toContain('12 から 答えです。')
+    expect.soft(text.replace(/\s/g, ''), voice).toContain('3かける4です。')
+    expect.soft(text, voice).toContain('12、矢印、答えです。')
     expect(await app.page.locator('.reader-text').innerText(), '画面には元のまま').toContain('3×4')
   }
 })
