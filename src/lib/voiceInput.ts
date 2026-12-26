@@ -1,4 +1,5 @@
 import { apiFetch, withTimeout } from './apiFetch'
+import { renewAudio } from './speech'
 
 /**
  * 声で質問するときの録音と聞き取り。
@@ -18,24 +19,34 @@ export type Recording = {
 
 /** マイクを使っている録音（準備中のものも）の数 */
 let micUsers = 0
+/** マイクを使ったあと、まだふつうの音に戻していない */
+let callAudio = false
 
 /**
- * マイクを使う間だけ、音の種類をブラウザに任せる。返した関数を、マイクを離したあとで呼ぶ。
- * iPad の Safari は、マイクを使うと「通話用」の音（小さい）に切り替え、音が鳴っている間は、マイクを離しても戻さない。
- * そこで、離したらふつうの音（ambient。マイクを使う前と同じ種類）を指定して戻す。
- * 指定したままだとマイクを使えないので、使う前に任せる設定（auto）へ戻す
+ * マイクを使う間だけ、音の種類をブラウザに任せる。返した関数を、マイクを離したあとで呼ぶ（used: 実際にマイクを使えたか）。
+ * iPad の Safari は、マイクを使うと「通話用」の音（小さい）に切り替える。種類を指定し直すだけでは戻らないので、
+ * 声の出口（AudioContext）を閉じて作り直し（renewAudio）、その間に、ふつうの音（playback）を指定する。
+ * 種類を指定したままだとマイクを使えず、出口を閉じても戻らないことがあるので、使う前から閉じるまでは、任せる設定（auto）にしておく
  */
-function borrowMic(): () => void {
+function borrowMic(): (used: boolean) => void {
   const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession
   micUsers++
   if (session) session.type = 'auto'
   let returned = false
-  return () => {
+  return (used) => {
     if (returned) return
     returned = true
     micUsers--
+    callAudio ||= used
     // 押し直した「質問」が、もう次の録音を準備しているときは、そちらが終わってから戻す
-    if (session && micUsers === 0) session.type = 'ambient'
+    if (!session || !callAudio || micUsers > 0) return
+    renewAudio(
+      () => micUsers === 0,
+      () => {
+        callAudio = false
+        session.type = 'playback'
+      },
+    )
   }
 }
 
@@ -48,7 +59,7 @@ export async function startRecording(): Promise<Recording> {
   let stream: MediaStream | undefined
   const release = () => {
     stream?.getTracks().forEach((t) => t.stop())
-    giveBack()
+    giveBack(!!stream)
   }
   try {
     stream = await navigator.mediaDevices.getUserMedia({

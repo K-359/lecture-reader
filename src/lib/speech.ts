@@ -261,6 +261,41 @@ function getAudioContext(): AudioContext {
   return audioCtx
 }
 
+/** 声の出口を作り直しているあいだ、終わるまで待つもの（ふだんは待たない） */
+let audioReady: Promise<void> = Promise.resolve()
+let renewing = 0
+/** マイクを離してから、声の出口を閉じるまでの間（ミリ秒）。離しきる前に閉じると、通話用の音のまま残ることがある */
+const MIC_SETTLE_MS = 200
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+/**
+ * マイクを離したあと、声の出口（AudioContext）を閉じて作り直す。
+ * iPad の Safari は、マイクを使うと「通話用」の音（小さい）に切り替え、マイクを離しても、声の出口が 1 つでも開いている間は戻さない。
+ * 待っている間に次の録音が始まったら（micFree が false）、何もしない。reset は、出口が閉じている間に呼ぶ（音の種類を指定する）。
+ * 答えを考えている間に終わるので、声が出るまでの時間は延びない
+ */
+export function renewAudio(micFree: () => boolean, reset: () => void) {
+  renewing++
+  audioReady = audioReady
+    .then(async () => {
+      await pause(MIC_SETTLE_MS)
+      if (!micFree()) return
+      const old = audioCtx
+      // 新しい出口は、画面を押した直後（5 秒以内）でないと音を出せない。録音が 30 秒で打ち切られたときなどは、同じ出口を止めて動かし直すだけにする
+      const renew = navigator.userActivation?.isActive ?? false
+      if (old) await Promise.race([renew ? old.close() : old.suspend(), pause(500)])
+      if (renew) audioCtx = null
+      if (!micFree()) return
+      reset()
+      await Promise.race([getAudioContext().resume(), pause(500)])
+    })
+    .catch((e: unknown) => console.warn('声の出口を作り直せませんでした', e))
+    .finally(() => {
+      renewing--
+    })
+}
+
 /** ブラウザの声を、押した操作の中で一度使ったか */
 let browserVoiceUnlocked = false
 
@@ -279,6 +314,8 @@ export function unlockSpeech() {
     u.volume = 0
     speechSynthesis.speak(u)
   }
+  // 閉じている途中の出口には鳴らせない（作り直したあとで、自分で動き出す）
+  if (renewing > 0) return
   const ctx = getAudioContext()
   if (ctx.state === 'suspended') void ctx.resume()
   const silent = ctx.createBufferSource()
@@ -440,7 +477,9 @@ function synthesizeCached(text: string, opts: SpeakOptions, signal: AbortSignal)
         const data = (await res.json().catch(() => ({}))) as { error?: string }
         throw new Error(data.error ?? (azure ? 'Azure' : ENGINE_NAMES[opts.engine as LocalEngine]) + ' で音声を作れませんでした。')
       }
-      const buffer = await getAudioContext().decodeAudioData(await res.arrayBuffer())
+      const data = await res.arrayBuffer()
+      await audioReady
+      const buffer = await getAudioContext().decodeAudioData(data)
       if (res.headers.get('X-TTS-Engine') === 'google') googleBuffers.add(buffer)
       return buffer
     })
@@ -503,6 +542,7 @@ function anySignal(a: AbortSignal, b: AbortSignal): AbortSignal {
  * 0.5 秒たっても動かなければ false（そのまま鳴らすと、音が出ないまま「鳴り終わった」も来ずに止まってしまう）
  */
 async function ensureAudioRunning(): Promise<boolean> {
+  await audioReady
   const ctx = getAudioContext()
   if (ctx.state === 'running') return true
   await Promise.race([ctx.resume().catch(() => undefined), new Promise((r) => setTimeout(r, 500))])
