@@ -16,20 +16,57 @@ export type Recording = {
   cancel: () => void
 }
 
+/** マイクを使っている録音（準備中のものも）の数 */
+let micUsers = 0
+
+/**
+ * マイクを使う間だけ、音の種類をブラウザに任せる。返した関数を、マイクを離したあとで呼ぶ。
+ * iPad の Safari は、マイクを使うと「通話用」の音（小さい）に切り替え、音が鳴っている間は、マイクを離しても戻さない。
+ * そこで、離したらふつうの音（ambient。マイクを使う前と同じ種類）を指定して戻す。
+ * 指定したままだとマイクを使えないので、使う前に任せる設定（auto）へ戻す
+ */
+function borrowMic(): () => void {
+  const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession
+  micUsers++
+  if (session) session.type = 'auto'
+  let returned = false
+  return () => {
+    if (returned) return
+    returned = true
+    micUsers--
+    // 押し直した「質問」が、もう次の録音を準備しているときは、そちらが終わってから戻す
+    if (session && micUsers === 0) session.type = 'ambient'
+  }
+}
+
 /** マイクで録音を始める。マイクを使えない（許可されていない・http で開いている）ときは例外 */
 export async function startRecording(): Promise<Recording> {
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
     throw new Error('この画面ではマイクを使えません。')
   }
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-  })
+  const giveBack = borrowMic()
+  let stream: MediaStream | undefined
+  const release = () => {
+    stream?.getTracks().forEach((t) => t.stop())
+    giveBack()
+  }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    })
+    return record(stream, release)
+  } catch (e) {
+    release()
+    throw e
+  }
+}
+
+function record(stream: MediaStream, release: () => void): Recording {
   const recorder = new MediaRecorder(stream)
   const chunks: Blob[] = []
   recorder.ondataavailable = (e) => {
     if (e.data.size > 0) chunks.push(e.data)
   }
-  const release = () => stream.getTracks().forEach((t) => t.stop())
   // 録音の途中でマイクが切れると、録音は自分で終わる。そのあと stop() しても「終わった」は届かないので、はじめから待っておく
   const ended = new Promise<void>((resolve) => {
     recorder.onstop = () => {

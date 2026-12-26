@@ -185,12 +185,20 @@ function getAudioContext(): AudioContext {
   return audioCtx
 }
 
+/** ブラウザの声を、押した操作の中で一度使ったか */
+let browserVoiceUnlocked = false
+
 /**
  * iOS の Safari では、タップの中で一度音を鳴らしておかないと、
  * 通信を待ってから鳴らした音が出ない。タップのたびに無音を流しておく。
+ * ブラウザの声は最初の 1 回だけにする（一度使えば、あとはいつでも使える）。iPad は、ブラウザの声が無音でも、
+ * その間ほかの音を小さくするので、毎回使うと、続けて鳴らす Azure の声の出だしが小さくなる
  */
 export function unlockSpeech() {
-  if (speechSupported) {
+  // 押した操作の中でないとき（自動で次へ進んだときなど）は、使ったことにならない
+  const pressed = navigator.userActivation?.isActive ?? true
+  if (speechSupported && !browserVoiceUnlocked && pressed) {
+    browserVoiceUnlocked = true
     const u = new SpeechSynthesisUtterance('')
     u.volume = 0
     speechSynthesis.speak(u)
