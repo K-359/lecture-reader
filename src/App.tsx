@@ -94,6 +94,12 @@ const STEP_MATH_WAIT_MS = 8000
 const GIST_WAIT_MS = 6000
 /** ページを通して読むとき、話の最初の文が届くのをこれ以上は待たない（届かなければ、書いてある順に読む） */
 const LECTURE_WAIT_MS = 15_000
+/** ▼ を押してこの時間たっても話が届かなければ、待つ間にページ番号と題を読む */
+const LEAD_AFTER_MS = 100
+/** 題が分かるのを待つ時間。間に合わなければ番号だけを読む */
+const LEAD_TITLE_WAIT_MS = 300
+/** これより長い題は、待つ間には読まない（文字数） */
+const LEAD_TITLE_MAX = 60
 /** 話している間に、何ページ先の話まで作っておくか */
 const LECTURES_AHEAD = 2
 /** 題のないページで、読み始める前に、読む順が分かるのを待つ時間 */
@@ -474,9 +480,9 @@ export default function App() {
   const readRef = useRef<{ pageNumber: number; parts: Set<string>; steps: number; overviewAfter?: Box } | null>(null)
   /**
    * ページを通して読むときに話している講義。index は今（最後に）話した文の番号。
-   * paused: その文の途中で止めた（次の ▼ で、同じ文から話し直す）
+   * paused: その文の途中で止めた（次の ▼ で、同じ文から話し直す）。begun: 話し始めた（先に読む題の途中では false）
    */
-  const lectureRef = useRef<{ pageNumber: number; live: LiveSteps; index: number; paused: boolean } | null>(null)
+  const lectureRef = useRef<{ pageNumber: number; live: LiveSteps; index: number; paused: boolean; begun: boolean } | null>(null)
   /** 講義を話している声の番号（speakGenRef と同じなら、今話している） */
   const lectureVoiceRef = useRef(-1)
   /** 講義を作れなかったページ。書いてある順に読む（ページを移ったら忘れて、作り直してみる） */
@@ -1801,13 +1807,14 @@ export default function App() {
 
   // ---------- ページを通して読む（1ページを1本の講義として話す） ----------
 
-  /** live の from 番目の文から、ページの終わりまで続けて話す。書けた文から話し始め、話している文を画面の下に出す */
-  const sayLecture = (n: number, live: LiveSteps, from: number, prefix: string, startedAt = performance.now()) => {
+  /**
+   * 講義の声を始める。話がまだ届いていなくても、lead（ページ番号と題）を先に読み、attach で渡された話を、同じ声のまま続ける。
+   * from: 何番目の文から話すか。prefix: 最初の文の前に付ける言葉。書けた文から話し始め、話している文を画面の下に出す
+   */
+  const openLecture = (n: number, from: number, lead: Segment | null, prefix: string, startedAt: number) => {
     begin()
     const gen = ++speakGenRef.current
     lectureVoiceRef.current = gen
-    const at = { pageNumber: n, live, index: from, paused: false }
-    lectureRef.current = at
     readRef.current = null
     voiceOnRef.current = true
     setMarker(null)
@@ -1816,16 +1823,24 @@ export default function App() {
     setStatus({ kind: 'speaking' })
     setVoiceNotice('')
     setResult({ source: 'lecture', ms: performance.now() - startedAt })
+    let live: LiveSteps | null = null
+    let leadOver: () => void = () => undefined
     let starts: number[] = []
     let shown = -1
     const show = (i: number) => {
-      const step = live.steps[i]
-      if (!step || shown === i) return
-      shown = at.index = i
+      const step = live?.steps[i]
+      if (!step || shown === i || !lectureRef.current) return
+      shown = lectureRef.current.index = i
+      lectureRef.current.begun = true
       cursorRef.current = { pageNumber: n, box: step.box ?? NOWHERE }
       setHighlights(step.box ? [step.box] : [])
       setFocus(step.box)
       showText(step.text)
+    }
+    if (lead) {
+      setHighlights(lead.box ? [lead.box] : [])
+      setFocus(lead.box)
+      showText(lead.text)
     }
     const feed = speakStream({
       engine,
@@ -1836,42 +1851,112 @@ export default function App() {
       onProgress: (offset) => {
         let i = 0
         while (i + 1 < starts.length && starts[i + 1] <= offset) i++
-        show(from + i)
+        if (lead) i--
+        if (i >= 0) show(from + i)
       },
-      onEnd: () =>
+      onEnd: () => {
+        const now = live
+        if (!now) return leadOver()
         voiceEnded(gen, () => {
           setHighlights([])
-          if (live.state === 'failed') report(live.problem || 'このページの話を、最後まで作れませんでした。')
+          if (now.state === 'failed') report(now.problem || 'このページの話を、最後まで作れませんでした。')
           else announce('このページはここまでです。')
-        }),
+        })
+      },
       onFallback: (message) => setVoiceNotice(`${message}（ブラウザの声で読みます）`),
       onNotice: setVoiceNotice,
     })
-    live.watch(() => {
-      if (gen !== speakGenRef.current) return false
-      const steps = live.steps.slice(from).map((st, i) => ({ ...st, text: (i === 0 ? prefix : '') + (/[。！？!?]\s*$/.test(st.text) ? st.text : `${st.text}。`) }))
-      const all = joinSegments(steps)
-      starts = all.starts
-      // 声が出る前から、最初の場所へ寄り始める
-      if (steps.length > 0 && shown < 0) show(from)
-      if (live.state === 'writing') feed.update(all.joined)
-      else feed.end(all.joined)
-      return live.state === 'writing'
-    })
-    // 読んでいる間に、先のページの話を作っておく。短いページのあとでも間に合うよう 2 ページ先まで（それより先は、勝手に頼まない）
-    if (doc) for (let k = 1; k <= LECTURES_AHEAD; k++) prepareLecture(doc, docId, n + k)
+    if (lead) feed.update(joinSegments([lead]).joined)
+    return {
+      gen,
+      /** 届いた話を、続けて話す */
+      attach: (got: LiveSteps) => {
+        live = got
+        lectureRef.current = { pageNumber: n, live: got, index: from, paused: false, begun: !lead }
+        got.watch(() => {
+          if (gen !== speakGenRef.current) return false
+          const steps = got.steps.slice(from).map((st, i) => ({ ...st, text: (i === 0 ? prefix : '') + (/[。！？!?]\s*$/.test(st.text) ? st.text : `${st.text}。`) }))
+          const all = joinSegments(lead ? [lead, ...steps] : steps)
+          starts = all.starts
+          // 声が出る前から、最初の場所へ寄り始める
+          if (steps.length > 0 && shown < 0 && !lead) show(from)
+          if (got.state === 'writing') feed.update(all.joined)
+          else feed.end(all.joined)
+          return got.state === 'writing'
+        })
+        // 読んでいる間に、先のページの話を作っておく。短いページのあとでも間に合うよう 2 ページ先まで（それより先は、勝手に頼まない）
+        if (doc) for (let k = 1; k <= LECTURES_AHEAD; k++) prepareLecture(doc, docId, n + k)
+      },
+      /** 話を作れなかった。先に読んだ lead を言い終えるまで待つ */
+      giveUp: () =>
+        new Promise<void>((resolve) => {
+          leadOver = resolve
+          feed.end(lead ? joinSegments([lead]).joined : '')
+        }),
+    }
+  }
+
+  /** live の from 番目の文から、ページの終わりまで続けて話す */
+  const sayLecture = (n: number, live: LiveSteps, from: number, prefix: string, startedAt = performance.now()) =>
+    openLecture(n, from, null, prefix, startedAt).attach(live)
+
+  /** 話が届く前に読む、ページ番号と題。題がすぐに分からないページでは、番号だけ */
+  const leadOf = async (n: number): Promise<Segment> => {
+    const title = async (): Promise<Segment | null> => {
+      const { items } = await pageContent(await getPage(doc!, n))
+      const first = items[0]
+      if (first?.type !== 'text' || first.garbled || !startsWithTitle(items)) return null
+      // 折り返した英語の題は、行の間に空白を入れる
+      const text = hitSegments(first).reduce((all, { text: line }) => all + (/[A-Za-z0-9]$/.test(all) && /^[A-Za-z0-9]/.test(line) ? ' ' : '') + line, '')
+      return text.length <= LEAD_TITLE_MAX ? { text: `${n}ページ目。${text}${/[。！？!?]\s*$/.test(text) ? '' : '。'}`, box: anchorOf(first) } : null
+    }
+    const got = await Promise.race([title().catch(() => null), new Promise<null>((resolve) => setTimeout(() => resolve(null), LEAD_TITLE_WAIT_MS))])
+    return got ?? { text: `${n}ページ目。`, box: null }
   }
 
   /**
    * n ページ目の講義を始める。from: 何番目の文からか、押した場所（その場所の話をしている文から）。
+   * 話がまだできていなければ、待つ間にページ番号と題を読む。
    * 講義を作れなければ false（呼んだ側で、書いてある順に読む）。取りやめになったときは、することがないので true
    */
   const startLecture = async (n: number, from: number | Box, turned: boolean, alive: () => boolean): Promise<boolean> => {
     if (!doc || noLectureRef.current.has(n)) return false
-    const gen = speakGenRef.current
+    let gen = speakGenRef.current
     const startedAt = performance.now()
     setStatus({ kind: 'reading' })
-    const live = await lectureNow(doc, docId, n, LECTURE_WAIT_MS)
+    const turn = () => {
+      if (!turned) return
+      pageNumberRef.current = n
+      setPageNumber(n)
+    }
+    const coming = lectureNow(doc, docId, n, LECTURE_WAIT_MS)
+    // ブラウザの声は、文章がそろってから読むので、先に題を読めない
+    if (from === 0 && engine !== 'browser') {
+      const late = await Promise.race([coming.then(() => false), new Promise<boolean>((resolve) => setTimeout(() => resolve(true), LEAD_AFTER_MS))])
+      const lead = late ? await leadOf(n) : null
+      if (gen !== speakGenRef.current || !alive()) return true
+      if (lead) {
+        // 題を読み始めたら、もうそのページにいる。止めて ▼ を押したら、このページの始めから
+        lectureRef.current = null
+        cursorRef.current = null
+        turn()
+        const voice = openLecture(n, 0, lead, '', startedAt)
+        gen = voice.gen
+        const live = await coming
+        if (gen !== speakGenRef.current || !alive()) return true
+        if (live) {
+          voice.attach(live)
+          return true
+        }
+        noLectureRef.current.add(n)
+        await voice.giveUp()
+        if (gen !== speakGenRef.current || !alive()) return true
+        // 題はもう読んだので、書いてある順に読むときは、その次から
+        if (lead.box) cursorRef.current = { pageNumber: n, box: lead.box }
+        return false
+      }
+    }
+    const live = await coming
     if (gen !== speakGenRef.current || !alive()) return true
     if (!live) {
       noLectureRef.current.add(n)
@@ -1884,10 +1969,7 @@ export default function App() {
       announce('このページはここまでです。')
       return true
     }
-    if (turned) {
-      pageNumberRef.current = n
-      setPageNumber(n)
-    }
+    turn()
     sayLecture(n, live, index, turned ? `${n}ページ目です。` : '', startedAt)
     return true
   }
@@ -1901,7 +1983,8 @@ export default function App() {
     if (noLectureRef.current.has(n)) return false
     if (samePage && n !== pageNumberRef.current) return true
     if (!at) return startLecture(n, cur && cur.box !== NOWHERE ? cur.box : 0, false, alive)
-    let index = at.index + (at.paused && dir === 1 ? 0 : dir)
+    // 途中で止めた文と、題を読んでいてまだ話していない文は、その文から
+    let index = at.index + ((at.paused || !at.begun) && dir === 1 ? 0 : dir)
     if (index >= at.live.steps.length && at.live.state === 'writing') {
       const gen = speakGenRef.current
       setStatus({ kind: 'reading' })
@@ -1922,7 +2005,7 @@ export default function App() {
     if (await startLecture(next, index, true, alive)) return true
     // 次のページの講義を作れなかった。そのページを、書いてある順に読む
     lectureRef.current = null
-    cursorRef.current = null
+    if (cursorRef.current?.pageNumber !== next) cursorRef.current = null
     pageNumberRef.current = next
     setPageNumber(next)
     return false
