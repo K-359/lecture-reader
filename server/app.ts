@@ -976,7 +976,11 @@ function isAskTurn(t: unknown): t is AskTurn {
 }
 
 /**
- * ページについての質問に答える。返事: { answer, box }（box は答えが話している場所。ページに対する 0〜1 の割合、なければ null）
+ * ページについての質問に答える。返事は 1 行 1 つの JSON（NDJSON）。
+ * - {"type":"answer", text}: 答えの続き。書いている途中から送る
+ * - {"type":"place", start, lines, box}: 答えの start 文字目からの文が話している場所。lines は行の番号（0 から）、box は行では表せない場所（なければ null）
+ * - {"type":"done", answer, places}: 最後まで書けた。答えと場所の全部
+ * - {"type":"error", error}: 途中で失敗した
  */
 app.post('/api/ask', async (c) => {
   const b = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
@@ -996,6 +1000,7 @@ app.post('/api/ask', async (c) => {
   const pageText = typeof b.pageText === 'string' ? b.pageText.slice(0, 4000) : ''
   const focusText = typeof b.focusText === 'string' ? b.focusText.slice(0, 1500) : ''
   const history = Array.isArray(b.history) ? b.history.filter(isAskTurn).slice(-4) : []
+  const lines = pageLines(b.lines)
   const startedAt = Date.now()
   const ms = client().messages.stream({
     model: askModel(),
@@ -1009,7 +1014,7 @@ app.post('/api/ask', async (c) => {
         content: [
           imageBlock(b.pageImage),
           ...(typeof b.detailImage === 'string' ? [imageBlock(b.detailImage)] : []),
-          { type: 'text', text: buildAskPrompt({ size, question, pageText, focusText, history }) },
+          { type: 'text', text: buildAskPrompt({ size, question, pageText, focusText, history, lines }) },
         ],
       },
     ],
@@ -1024,15 +1029,19 @@ app.post('/api/ask', async (c) => {
     else queued.push(line)
   }
 
-  // 答え（answer）は JSON の最初の欄なので、書いている途中から取り出して送る（ブラウザは届いた文から読み始める）
+  // 答えの文は、書いている途中から取り出して送る（ブラウザは届いた文から読み始める）。場所は、その文より先に送る
   let sentAnswer = ''
+  let sentPlaces = 0
   let firstMs = 0
   ms.on('text', (_delta, snapshot) => {
-    const answer = partialJsonString(snapshot, 'answer')
-    if (answer === null || answer === sentAnswer) return
-    if (!firstMs) firstMs = Date.now() - startedAt
-    emit({ type: 'answer', text: answer.slice(sentAnswer.length) })
-    sentAnswer = answer
+    const { answer, places } = answerSoFar(snapshot, size, lines.length)
+    // 前の版の画面は place を知らず、失敗とみなすので、行の一覧を送ってきた画面にだけ送る
+    if (Array.isArray(b.lines)) for (; sentPlaces < places.length; sentPlaces++) emit({ type: 'place', ...places[sentPlaces] })
+    if (answer.length > sentAnswer.length) {
+      if (!firstMs) firstMs = Date.now() - startedAt
+      emit({ type: 'answer', text: answer.slice(sentAnswer.length) })
+      sentAnswer = answer
+    }
   })
 
   // 最初の文字が届くまでに失敗したら（APIキーの間違いや混雑など）、ふつうのエラーとして返す
@@ -1052,31 +1061,51 @@ app.post('/api/ask', async (c) => {
     try {
       const response = await ms.finalMessage()
       if (response.stop_reason === 'refusal') {
-        emit({ type: 'done', answer: 'この質問には答えられません。', box: null })
+        emit({ type: 'done', answer: 'この質問には答えられません。', places: [] })
         return
       }
       const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
-      let parsed: { answer?: unknown; box?: unknown } = {}
-      try {
-        parsed = JSON.parse(json) as { answer?: unknown; box?: unknown }
-      } catch {
+      const { answer, places } = answerSoFar(json, size, lines.length)
+      if (!answer.trim()) {
         console.error('[ask] 返事の形が正しくありません:', json.slice(0, 200))
-      }
-      const answer = typeof parsed.answer === 'string' ? parsed.answer.trim() : ''
-      if (!answer) {
         emit({ type: 'error', error: '答えを作れませんでした。' })
         return
       }
       console.log(
         `[ask] first ${firstMs}ms / done ${Date.now() - startedAt}ms model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
       )
-      emit({ type: 'done', answer, box: toBox(parsed.box, size) })
+      emit({ type: 'done', answer, places })
     } catch (error) {
       if (ms.aborted) return
       emit({ type: 'error', error: apiErrorResponse('ask', error)[0].error })
     }
   })
 })
+
+/** 答えの start 文字目からの文が話している場所 */
+type AnswerPlace = { start: number; lines: number[]; box: Box | null }
+
+/**
+ * 書きかけの答えから、今までに書けた文と、文の前に付けた場所の印（⟦5,6⟧・⟦box 左,上,右,下⟧・⟦⟧）を取り出す。印は声にしない。
+ * 続きが届いても、前に取り出した分は変わらない（書きかけの印は、閉じるまで待つ）
+ */
+export function answerSoFar(snapshot: string, size: ImageSize, count: number): { answer: string; places: AnswerPlace[] } {
+  const raw = partialJsonString(snapshot, 'answer') ?? ''
+  const open = raw.lastIndexOf('⟦')
+  const whole = open > raw.lastIndexOf('⟧') ? raw.slice(0, open) : raw
+  let answer = ''
+  const places: AnswerPlace[] = []
+  whole.split(/⟦([^⟦⟧]*)⟧/).forEach((part, i) => {
+    if (i % 2 === 0) {
+      answer += answer ? part : part.trimStart()
+      return
+    }
+    const numbers = (part.match(/\d+/g) ?? []).map(Number)
+    const box = /box/.test(part)
+    places.push({ start: answer.length, lines: box ? [] : lineNumbers(numbers, count), box: box ? toBox(numbers, size) : null })
+  })
+  return { answer: answer.replace(/[⟦⟧]/g, ''), places }
+}
 
 /**
  * 書きかけの JSON から、文字列の欄 key の、今まで書かれた分を取り出す（まだ欄が始まっていなければ null）。

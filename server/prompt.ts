@@ -364,7 +364,12 @@ export const ASK_SYSTEM_PROMPT = `${OWN_VOICE}
 - 質問が聞き取れていない・意味が通らないときは、推測で長く答えず、「もう一度、言い方を変えて聞いてください」とだけ言う。
 - 赤い四角そのものには触れない。
 
-box: 答えが話しているスライドの場所を、1枚目の画像のピクセル座標 [左, 上, 右, 下] で返す（画面で光らせて、学生の目を案内する）。特定の場所の話でなければ [] にする。`
+場所の印: answer の1文ごとに、文のすぐ前へ、その文が話している場所を ⟦ ⟧ で書く。アプリが取り除いて、その文を読み上げる間、そこを画面で光らせる（学生には聞こえない）。
+- 行の一覧にある所の話なら、行の番号。例: ⟦5,6⟧。その文の話に当たる行だけを選ぶ。
+- 図の中など、行の番号では表せない所なら、box のあとに、1枚目の画像のピクセル座標（左,上,右,下）。例: ⟦box 120,300,480,520⟧。その文が話している部品だけを囲む。
+- スライドの特定の場所の話でない文は、⟦⟧。
+- 全部の文の前に、1つずつ書く。まとめて書かない。印のために文を足したり、答えの長さや言い方を変えたりしない。
+書き方の例: ⟦3⟧大事なのは、粉より先に水を入れることです。⟦box 610,220,900,480⟧右の絵では、瓶の水を先に注いでいます。⟦⟧順番が逆だと、だまになりやすくなります。`
 
 export type AskTurn = { question: string; answer: string }
 
@@ -374,6 +379,7 @@ export function buildAskPrompt(opts: {
   pageText: string
   focusText: string
   history: AskTurn[]
+  lines: PageLine[]
 }): string {
   const history = opts.history.length
     ? `\nこのページで、これまでにした質問と答え（古い順）:\n${opts.history.map((t) => `学生: ${t.question}\nあなた: ${t.answer}`).join('\n')}\n`
@@ -383,17 +389,20 @@ export function buildAskPrompt(opts: {
 
 ページの文字データ:
 ${opts.pageText || '（なし）'}
+
+行の一覧（番号 [左,上,右,下] 文字。場所の印に使う。式の文字は崩れていることがある）:
+${listLines(opts.lines, opts.size, false) || '（なし。場所は box で書く）'}
 ${focus}${history}
 学生の質問: ${opts.question}`
 }
 
+/** 場所を別の欄や配列にすると、返事の形が複雑になり、最初の字が 0.5 秒遅れる。文の中に印（⟦5,6⟧）で書かせて、サーバーで取り除く */
 export const ASK_SCHEMA = {
   type: 'object',
   properties: {
     answer: { type: 'string' },
-    box: { type: 'array', items: { type: 'number' } },
   },
-  required: ['answer', 'box'],
+  required: ['answer'],
   additionalProperties: false,
 } as const
 

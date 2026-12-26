@@ -3,6 +3,7 @@ import {
   askAbout,
   explainAt,
   readAt,
+  type AnswerPlace,
   type AskTurn,
   type ExplainContext,
   type ExplainStep,
@@ -930,13 +931,24 @@ export default function App() {
   )
 
   /**
-   * 少しずつ届く答え（質問の答え）を、届いた文から読む。答えが話している場所（box）は最後に分かるので、
-   * 分かったら setBox で光らせる。onVoice: 声が出始めたとき
+   * 少しずつ届く答え（質問の答え）を、届いた文から読む。話している文の場所を光らせ、文が進むと次の場所へ動かす。
+   * 場所の分からない文は、前の文の場所のままにする。onVoice: 声が出始めたとき
    */
   const sayStreaming = useCallback(
     (startedAt: number, onVoice?: () => void) => {
       const gen = ++speakGenRef.current
-      let box: Box | null = null
+      let places: AnswerPlace[] = []
+      /** 今読んでいる所（答えの何文字目か） */
+      let at = 0
+      let shown: AnswerPlace | undefined
+      const show = () => {
+        const place = places.findLast((q) => q.start <= at)
+        if (!place || place.start === shown?.start || gen !== speakGenRef.current) return
+        shown = place
+        setSelection(null)
+        setHighlights(place.box ? [place.box] : [])
+        setFocus(place.box)
+      }
       voiceOnRef.current = true
       setStatus({ kind: 'speaking' })
       setVoiceMs(null)
@@ -951,16 +963,23 @@ export default function App() {
           setVoiceMs(performance.now() - startedAt)
           onVoice?.()
         },
-        onProgress: () => setFocus(box),
+        onProgress: (offset) => {
+          at = offset
+          show()
+        },
         onEnd: () => voiceEnded(gen),
         onFallback: (message) => setVoiceNotice(`${message}（ブラウザの声で読みます）`),
         onNotice: setVoiceNotice,
       })
       return {
-        update: feed.update,
-        end: (full: string, at: Box | null) => {
-          box = at
-          if (gen === speakGenRef.current) setFocus(at)
+        update: (soFar: string, got: AnswerPlace[]) => {
+          places = got
+          show()
+          feed.update(soFar)
+        },
+        end: (full: string, got: AnswerPlace[]) => {
+          places = got
+          show()
           feed.end(full)
         },
       }
@@ -1576,7 +1595,7 @@ export default function App() {
     setAsking('thinking')
     const { controller, startedAt } = begin()
     // 答えは書いている途中から届くので、届いた文から読み始める（全部そろうのを待たない）
-    const voice: { current: ReturnType<typeof sayStreaming> | null; soFar: string } = { current: null, soFar: '' }
+    const voice: { current: ReturnType<typeof sayStreaming> | null; soFar: string; places: AnswerPlace[] } = { current: null, soFar: '', places: [] }
     try {
       const question = await transcribe(await toWav16k(await recording.rec.stop()), controller.signal)
       if (controller.signal.aborted) return
@@ -1601,29 +1620,29 @@ export default function App() {
           focusText: item ? heardTextRef.current : '',
           history,
         },
+        await pageLines(p).catch(() => []),
         controller.signal,
-        (soFar) => {
+        (soFar, places) => {
           if (controller.signal.aborted) return
           // 欄には 1〜2 行しか見えないことがあるので、答えを先に出す
           setText(`${soFar}\n\n質問：${question}`)
           voice.soFar = soFar
+          voice.places = places
           // 声が出始めたら、「考え中」の光を消す
           voice.current ??= sayStreaming(startedAt, () => setAsking((a) => (a === 'thinking' ? 'idle' : a)))
-          voice.current.update(soFar)
+          voice.current.update(soFar, places)
         },
       )
       if (controller.signal.aborted) return
       askHistoryRef.current = { pageNumber: n, turns: [...history, { question, answer: res.answer }].slice(-4) }
       setText(`${res.answer}\n\n質問：${question}`)
-      setSelection(null)
-      setHighlights(res.box ? [res.box] : [])
       setResult({ source: 'answer', ms: performance.now() - startedAt })
-      if (voice.current) voice.current.end(res.answer, res.box)
-      else sayParts([{ text: res.answer, box: res.box }], startedAt)
+      voice.current ??= sayStreaming(startedAt)
+      voice.current.end(res.answer, res.places)
     } catch (err) {
       if (voice.current && !controller.signal.aborted) {
         // 途中まで届いた答えは最後まで読み、そのあとで失敗を伝える
-        voice.current.end(voice.soFar, null)
+        voice.current.end(voice.soFar, voice.places)
         report(messageOf(err, '答えを最後まで作れませんでした。'))
       } else fail(controller, err)
     } finally {

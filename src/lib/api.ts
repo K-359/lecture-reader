@@ -196,9 +196,12 @@ export async function findGists(image: PageImage, items: GistItem[], pageText: s
 /** 声での質問のやり取り（同じページで続けて聞いたとき、前の質問を踏まえて答えてもらう） */
 export type AskTurn = { question: string; answer: string }
 
+/** 答えの start 文字目からの文が話している場所（特定の場所の話でなければ null） */
+export type AnswerPlace = { start: number; box: Box | null }
+
 /**
- * ページについての質問に答えてもらう。box は答えが話している場所（なければ null）。
- * 答えは書いている途中から少しずつ届くので、届くたびに onAnswer（今までに届いた答え全体）を呼ぶ。
+ * ページについての質問に答えてもらう。答えは書いている途中から少しずつ届くので、答えか場所が届くたびに、
+ * onAnswer（今までに届いた答え全体と、文ごとの場所）を呼ぶ。lines はページの行の一覧（話している場所を、行の番号で答えてもらう）。
  * 返事は1行1つの JSON（サーバーの /api/ask を参照）
  */
 export async function askAbout(
@@ -212,13 +215,14 @@ export async function askAbout(
     focusText: string
     history: AskTurn[]
   },
+  lines: PageLine[],
   signal?: AbortSignal,
-  onAnswer?: (soFar: string) => void,
-): Promise<{ answer: string; box: Box | null }> {
+  onAnswer?: (soFar: string, places: AnswerPlace[]) => void,
+): Promise<{ answer: string; places: AnswerPlace[] }> {
   const res = await apiFetch('/api/ask', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(req),
+    body: JSON.stringify({ ...req, lines: sendLines(lines) }),
     signal: withTimeout(signal),
   })
   if (!res.ok || !res.body) {
@@ -228,6 +232,9 @@ export async function askAbout(
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = ''
   let soFar = ''
+  let places: AnswerPlace[] = []
+  type Place = { start: number; lines: number[]; box: Box | null }
+  const placeOf = ({ start, lines: own, box }: Place): AnswerPlace => ({ start, box: areaOf(own.flatMap((n) => (lines[n] ? [lines[n].box] : [])), box) })
   for (;;) {
     const { value, done } = await reader.read()
     if (value) buffer += value
@@ -238,12 +245,16 @@ export async function askAbout(
       if (!line) continue
       const msg = JSON.parse(line) as
         | { type: 'answer'; text: string }
-        | { type: 'done'; answer: string; box: Box | null }
+        | ({ type: 'place' } & Place)
+        | { type: 'done'; answer: string; places?: Place[] }
         | { type: 'error'; error: string }
       if (msg.type === 'answer') {
         soFar += msg.text
-        onAnswer?.(soFar)
-      } else if (msg.type === 'done') return { answer: msg.answer, box: msg.box ?? null }
+        onAnswer?.(soFar, places)
+      } else if (msg.type === 'place') {
+        places = [...places, placeOf(msg)]
+        if (soFar) onAnswer?.(soFar, places)
+      } else if (msg.type === 'done') return { answer: msg.answer, places: (msg.places ?? []).map(placeOf) }
       else throw new Error(msg.error)
     }
     if (done) throw new Error('答えを作れませんでした。')
