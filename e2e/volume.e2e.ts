@@ -79,3 +79,28 @@ test('ブラウザの声の準備（無音の声）は、最初の 1 回だけ',
   // 毎回鳴らすと、そのたびに声の出だしが小さくなる
   expect((await audio(app)).silent).toBe(1)
 })
+
+test('質問のあと、押した直後でなくても（録音が打ち切られたときなど）、声の出口を失わずに答えを読む', async ({ app }) => {
+  await app.open(pdfs.a(), 'a.pdf')
+  await app.press(0.2, 0.33, { touch: true })
+  await app.waitHeard('あの1ページの項目その一です。')
+  await recording(app)
+  await app.fake((e) => { e.pressed = false })
+  await ask(app).tap()
+  await app.waitHeard('答えの2文目です。')
+  // 新しい出口は音を出せないので、作り直さない（作り直すと、ブラウザの声に変わってしまう）
+  expect((await app.heard()).map((h) => h.by)).not.toContain('browser')
+  expect(app.errors).toEqual([])
+})
+
+test('声の出口は、質問のたびに 1 つに保つ（開けたままためない）', async ({ app }) => {
+  await app.open(pdfs.a(), 'a.pdf')
+  for (let i = 1; i <= 2; i++) {
+    await recording(app)
+    await ask(app).tap()
+    await expect.poll(async () => (await app.heard()).filter((h) => h.text.includes('答えの2文目です。')).length).toBe(i)
+    await app.waitQuiet()
+  }
+  expect(await app.page.evaluate(() => (window as any).__e2e.audio.open)).toBe(1)
+  expect(await app.page.evaluate(() => (window as any).__e2e.audio.contexts)).toBe(3)
+})

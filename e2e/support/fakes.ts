@@ -9,14 +9,16 @@ export function installFakes() {
     charMs: 40,
     heard: [] as { by: 'server' | 'browser'; text: string; at: number; end: number | null; cut: boolean; quiet?: boolean }[],
     /** 偽の AudioContext の状態。'suspended' にすると resume() が効くかどうかは resumable で決まる */
-    audio: { state: 'running', resumable: true, contexts: 0 },
+    audio: { state: 'running', resumable: true, contexts: 0, open: 0 },
+    /** 押した操作の直後か（null: ブラウザに聞く）。直後でもマイクの使用中でもないと、新しい声の出口は音を出せない */
+    pressed: null as boolean | null,
     /** ブラウザの声。broken: 頼んでも何も起きない（iPad で押した直後でないときなど） */
     browserVoice: { broken: false },
     /** 頼まれた無音の声の数。iPad では、無音でもほかの音（サーバーの声）がいったん小さくなる */
     silentUtterances: 0,
     /**
-     * iPad の音の出し方。マイクを使うと「通話用」（音が小さい）になり、マイクを離しても、種類を指定し直すまで戻らない。
-     * マイクを使っている間に指定し直しても戻らない
+     * iPad の音の出し方。マイクを使うと「通話用」（音が小さい）になり、マイクを離しただけでも、種類を指定し直しただけでも戻らない。
+     * マイクを離し、種類の指定も外した（auto）うえで、開いている声の出口（AudioContext）を全部閉じたときだけ戻る
      */
     session: { type: 'auto', call: false, live: 0 },
     mic: { delay: 0, deny: false, asked: 0, recording: 0, released: 0 },
@@ -30,13 +32,18 @@ export function installFakes() {
     private timer = 0
     private log: any = null
     private ended = false
+    private ctx: FakeAudioContext
+    constructor(ctx: FakeAudioContext) {
+      super()
+      this.ctx = ctx
+    }
     connect() {}
     disconnect() {}
     start(_when = 0, offset = 0, duration?: number) {
       const b = this.buffer
       if (!b?.text) return
       this.log = { by: 'server', text: b.text, at: performance.now(), end: null, cut: false, quiet: e2e.session.call }
-      if (e2e.audio.state !== 'running') return // 止まっている間は鳴らず、終わりも来ない
+      if (this.ctx.state !== 'running') return // 止まっている間は鳴らず、終わりも来ない
       e2e.heard.push(this.log)
       this.timer = window.setTimeout(() => this.finish(false), (duration ?? b.duration - offset) * 1000)
     }
@@ -59,28 +66,42 @@ export function installFakes() {
   }
   class FakeAudioContext {
     destination = {}
+    private closed = false
+    private allowed = false
     constructor() {
       e2e.audio.contexts++
+      e2e.audio.open++
+      this.allow()
+    }
+    private allow() {
+      this.allowed ||= e2e.session.live > 0 || navigator.userActivation.isActive
     }
     get state() {
-      return e2e.audio.state
+      return this.closed ? 'closed' : this.allowed ? e2e.audio.state : 'suspended'
     }
     get currentTime() {
       return performance.now() / 1000
     }
     async resume() {
-      if (e2e.audio.resumable) e2e.audio.state = 'running'
+      if (this.closed) throw new DOMException('閉じた声の出口', 'InvalidStateError')
+      this.allow()
+      if (this.allowed && e2e.audio.resumable) e2e.audio.state = 'running'
       else await new Promise(() => {})
     }
     async suspend() {
       e2e.audio.state = 'suspended'
     }
-    async close() {}
+    async close() {
+      if (this.closed) throw new DOMException('閉じた声の出口', 'InvalidStateError')
+      this.closed = true
+      e2e.audio.open--
+      if (e2e.audio.open === 0 && e2e.session.live === 0 && e2e.session.type === 'auto') e2e.session.call = false
+    }
     createBuffer(_ch: number, length: number, rate: number) {
       return makeBuffer(length / rate)
     }
     createBufferSource() {
-      return new FakeSource()
+      return new FakeSource(this)
     }
     async decodeAudioData(data: ArrayBuffer) {
       const o = JSON.parse(new TextDecoder().decode(data)) // 壊れた音声なら例外（本物と同じく失敗する）
@@ -153,6 +174,16 @@ export function installFakes() {
   Object.defineProperty(window, 'speechSynthesis', { value: synth, configurable: true })
   w.SpeechSynthesisUtterance = FakeUtterance
 
+  const activation = navigator.userActivation
+  Object.defineProperty(navigator, 'userActivation', {
+    value: {
+      get isActive() {
+        return e2e.pressed ?? activation?.isActive ?? true
+      },
+    },
+    configurable: true,
+  })
+
   Object.defineProperty(navigator, 'audioSession', {
     value: {
       get type() {
@@ -160,7 +191,6 @@ export function installFakes() {
       },
       set type(type: string) {
         e2e.session.type = type
-        if (type !== 'auto' && type !== 'play-and-record' && !e2e.session.live) e2e.session.call = false
       },
     },
     configurable: true,
