@@ -94,7 +94,7 @@ test('質問の答えに残った記号を、読み方に直して読む', async
   await quick(app)
   const answer = '面積は3×4です。だから12→答えです。'
   const nd = (...l: object[]) => l.map((o) => JSON.stringify(o) + '\n').join('')
-  app.api.set('/api/ask', { chunks: [{ data: nd({ type: 'answer', text: '面積は3×4です。だか' }) }, { wait: 200, data: nd({ type: 'answer', text: 'ら12→答えです。' }) }, { wait: 50, data: nd({ type: 'done', answer, box: null }) }] })
+  app.api.set('/api/ask', { chunks: [{ data: nd({ type: 'answer', text: '面積は3×4です。だか' }) }, { wait: 200, data: nd({ type: 'answer', text: 'ら12→答えです。' }) }, { wait: 50, data: nd({ type: 'done', answer, places: [] }) }] })
   await app.open(pdfs.a(), 'a.pdf')
   for (const voice of ['Azure', '標準の声']) {
     await app.button(voice).click()

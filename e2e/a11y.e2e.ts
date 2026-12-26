@@ -63,7 +63,7 @@ test('a11y-1 失敗したことを、声でも伝える', async ({ app }) => {
 })
 
 test('a11y-4 質問の答えを読んでいる間、その答えの文字が下の欄に見える', async ({ app }) => {
-  app.api.set('/api/ask', { chunks: [{ data: nd({ type: 'answer', text: 'スライドの見出しです。' }) }, { wait: 50, data: nd({ type: 'done', answer: 'スライドの見出しです。', box: null }) }] })
+  app.api.set('/api/ask', { chunks: [{ data: nd({ type: 'answer', text: 'スライドの見出しです。' }) }, { wait: 50, data: nd({ type: 'done', answer: 'スライドの見出しです。', places: [] }) }] })
   await app.open(pdfs.a(), 'a.pdf')
   await app.fake((e) => void (e.charMs = 250))
   await app.button('声で質問する').tap()

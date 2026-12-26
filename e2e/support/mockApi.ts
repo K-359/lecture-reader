@@ -41,7 +41,7 @@ export const DEFAULTS: Record<string, Handler> = {
   '/api/gist': (c) => ({ delay: 30, body: { says: (c.body?.items ?? []).map(() => '') } }),
   '/api/table': { delay: 100, body: { rows: [] } },
   '/api/stt': { delay: 50, body: { text: 'これは何ですか' } },
-  '/api/ask': { delay: 50, chunks: [{ data: ndjson({ type: 'answer', text: '答えの1文目です。' }) }, { wait: 50, data: ndjson({ type: 'answer', text: '答えの2文目です。' }) }, { wait: 50, data: ndjson({ type: 'done', answer: '答えの1文目です。答えの2文目です。', box: null }) }] },
+  '/api/ask': { delay: 50, chunks: [{ data: ndjson({ type: 'answer', text: '答えの1文目です。' }) }, { wait: 50, data: ndjson({ type: 'answer', text: '答えの2文目です。' }) }, { wait: 50, data: ndjson({ type: 'done', answer: '答えの1文目です。答えの2文目です。', places: [] }) }] },
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))

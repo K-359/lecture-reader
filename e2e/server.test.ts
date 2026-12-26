@@ -4,7 +4,7 @@ import Anthropic from '@anthropic-ai/sdk'
 
 // サーバーだけの確認。npx tsx --test --test-force-exit e2e/server.test.ts
 process.env.ANTHROPIC_API_KEY = 'test'
-const { app, columnOrder, distinctFigures, droppedFormula, finishedItems, lineRange, plainProbability, plainSymbols, readingOrder, sayable, timeTableSteps, titleLines, toSteps, untold, uprightVector, withoutCounts, withoutRemarks } = await import('../server/app.ts')
+const { answerSoFar, app, columnOrder, distinctFigures, droppedFormula, finishedItems, lineRange, plainProbability, plainSymbols, readingOrder, sayable, timeTableSteps, titleLines, toSteps, untold, uprightVector, withoutCounts, withoutRemarks } = await import('../server/app.ts')
 const { timeTable } = await import('../server/prompt.ts')
 
 const img = { pageImage: 'aaaa', detailImage: 'aaaa', pageWidth: 1000, pageHeight: 600 }
@@ -391,4 +391,24 @@ test('Azure の声: 標準の速さでは、料金に数えられる速さのタ
   await synthesizeAzure('粉 & 水', 'ja-JP-NanamiNeural', 1.3)
   assert.match(sent[0], /<voice name="ja-JP-NanamiNeural">粉 &amp; 水<\/voice>/)
   assert.match(sent[1], /<prosody rate="1.30">粉 &amp; 水<\/prosody>/)
+})
+
+test('質問の答え: 場所の印を取り除きながら、書いている途中から文を取り出す。前に出した分は変わらず、印の書きかけは声にしない', () => {
+  const whole = '{"answer":"⟦2⟧粉は\\"左\\"の袋です。⟦box 500,0,1000,300⟧水は右の瓶です。瓶は重いです。⟦⟧量は決まっていません。"}'
+  const size = { width: 1000, height: 600 }
+  const told = '粉は"左"の袋です。水は右の瓶です。瓶は重いです。量は決まっていません。'
+  for (let end = 1; end <= whole.length; end++) {
+    const { answer } = answerSoFar(whole.slice(0, end), size, 3)
+    assert.ok(told.startsWith(answer), answer)
+  }
+  const { answer, places } = answerSoFar(whole, size, 3)
+  assert.equal(answer, told)
+  assert.deepEqual(places, [
+    { start: 0, lines: [1], box: null },
+    { start: 10, lines: [], box: { left: 0.5, top: 0, right: 1, bottom: 0.5 } },
+    { start: 25, lines: [], box: null },
+  ])
+  // ない行の番号・印のない答えでも、答えは読める
+  assert.deepEqual(answerSoFar('{"answer":"⟦9⟧粉です。"}', size, 3), { answer: '粉です。', places: [{ start: 0, lines: [], box: null }] })
+  assert.deepEqual(answerSoFar('{"answer":"粉です。"}', size, 3), { answer: '粉です。', places: [] })
 })
