@@ -411,7 +411,7 @@ export function toSteps(raw: unknown, size: ImageSize, source = '', noTimes = fa
   if (!Array.isArray(raw)) return []
   return raw.flatMap((s: unknown): Step[] => {
     const o = s as Record<string, unknown> | null
-    const text = typeof o?.text === 'string' ? withoutCounts(plainSymbols(o.text.replace(MARK_FRAME, '').trim())) : ''
+    const text = typeof o?.text === 'string' ? withoutCounts(plainSymbols(o.text.trim().replace(MARK_FRAME, '').replace(MARK_PLACE, 'ここは、').trim())) : ''
     // 押した位置の印を、図の一部のように話してしまった文は使わない
     if (!text || MARK_WORDS.test(text) || (noTimes && TIME_SPAN.test(text)) || (BOTH_WAYS.test(text) && !BOTH_WAYS.test(source))) return []
     return [{ text, box: toBox(o?.box, size) }]
@@ -540,6 +540,12 @@ export function untold(words: PageLine[], told: string): Step[] {
 
 /** 選んだ範囲に描き足した四角のことを言っている、文の頭の言葉（「赤枠の中は、」）。続きは使える。「赤い四角は、」だけなら、図の中の赤い四角のこともあるので外さない */
 const MARK_FRAME = /^赤い?(?:(?:枠|四角)(?:の?[内中]|の範囲|の部分|で囲んだ[^、]{1,6})|枠)(?:は|では|には|の)、?/
+
+/**
+ * 「赤い丸のところは、〜です」のように、押した位置の印（capture.ts）で場所を言った、文の頭の言葉。
+ * 続きは、押した所の正しい説明なので、「ここは、」に言いかえて使う（文ごと捨てると、説明が 1 文だけのとき、何も残らない）
+ */
+const MARK_PLACE = /^赤い?(?:丸|円|印)(?:の?(?:ところ|所|あたり|辺り|付近|部分|位置|場所|中)|で(?:囲ん|示し|指し)[だた](?:の|ところ|所|部分|場所|あたり))は、?/
 
 /** 画像に描き足した印（capture.ts）のことを言っている言葉 */
 const MARK_WORDS = /赤い?(?:丸|円|印)(?:の|が|は|で|を|に|付近)|指した(?:場所|位置|所)/
