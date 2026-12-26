@@ -20,6 +20,10 @@ import {
   MATH_SYSTEM_PROMPT,
   buildMathPrompt,
   buildReadRegionPrompt,
+  buildGistPrompt,
+  GIST_SCHEMA,
+  GIST_SYSTEM_PROMPT,
+  type GistItem,
   type PageLine,
   ASK_SYSTEM_PROMPT,
   buildAskPrompt,
@@ -32,6 +36,8 @@ import {
   SYSTEM_PROMPT,
   type ExplainTarget,
   type ReadUnit,
+  isTicks,
+  timeTable,
 } from './prompt.ts'
 import {
   AzureUnavailableError,
@@ -254,6 +260,11 @@ app.post('/api/read', async (c) => {
 
 /** 書き起こしに混ざった、AI の断り書き（「見出しは赤い四角の外にあるため…」など）を除く。画像に描いた印は、資料には出てこない */
 export function withoutRemarks(text: string): string {
+  // 式の書き起こしで、入れないものに当たると気づいたときの独り言
+  if (/(?:なので|ため)、?(?:除く|除外|省く|入れない|書かない)|図の中の字(?:は|なので)/.test(text)) return ''
+  // 式を組み立てずに、部品の記号だけを 1 行ずつ並べたもの。その行は、あとで画像から読み直す
+  const lines = text.split('\n').filter((s) => s.trim())
+  if (lines.length >= 3 && lines.every((s) => /^\s*\$[^$=+\s]{1,12}\$\s*$/.test(s))) return ''
   if (!/赤い(?:四角|丸|円|印|枠)/.test(text)) return text
   return text
     .split(/(?<=[。\n])/)
@@ -301,6 +312,8 @@ type ExplainRequest = {
   pageHeight: number
   target: ExplainTarget
   pageText?: string
+  /** 図の中の字と、その範囲（PDF から取り出したもの） */
+  words?: unknown
 }
 
 const isUnit = (v: unknown): v is number => typeof v === 'number' && v >= 0 && v <= 1
@@ -370,16 +383,155 @@ function figureBox(raw: unknown, target: ExplainTarget, size: ImageSize): Box | 
   return toBox(raw, size)
 }
 
-/** くわしい説明の文を確かめて整える */
-export function toSteps(raw: unknown, size: ImageSize): Step[] {
+/** 塗ったマスの時刻を言っている文（「時刻5に到着」「2から6まで」「3マス」） */
+const TIME_SPAN = /時刻\s*\d|\d+\s*(?:時(?!間)|から|〜|まで|マス)/
+
+/** 図の中の部品を数えた言葉。数え間違えやすく、なくても通じるので、数だけを除く */
+const COUNT = '(?:\\d+|[一二三四五六七八九十])'
+const PART = '(?:[上下左右]向きの|黒い|赤い|青い|黄色い)?(?:点|丸|円|矢印|線|直線|スレッド|棒|帯|柱|三角|四角|マス)'
+const COUNT_BEFORE = new RegExp(`${COUNT}(?:つ|個|本|点)の(?=${PART})`, 'g')
+const COUNT_AFTER = new RegExp(`(${PART})(?:が)?${COUNT}(?:つ|個|本)(?=[です、。でとが])`, 'g')
+export const withoutCounts = (text: string): string => text.replace(COUNT_BEFORE, '').replace(COUNT_AFTER, '$1')
+
+/** 向かい合う矢印と決めつけた文。交わっただけの線を、両向きの矢印と見間違えやすい */
+const BOTH_WAYS = /両向き|双方向|両方向|両矢印|向きの両方|互いに(?:行き来|向き合)/
+
+/**
+ * くわしい説明の文を確かめて整える。source は、図とページに字で書かれていること。
+ * noTimes: 時刻をマスで表した表（timeTable）。塗ったマスの時刻は、画像を見せても何度も読み違えるので、時刻を言う文は使わない
+ */
+export function toSteps(raw: unknown, size: ImageSize, source = '', noTimes = false): Step[] {
   if (!Array.isArray(raw)) return []
   return raw.flatMap((s: unknown): Step[] => {
     const o = s as Record<string, unknown> | null
-    const text = typeof o?.text === 'string' ? o.text.trim() : ''
+    const text = typeof o?.text === 'string' ? withoutCounts(plainSymbols(o.text.replace(MARK_FRAME, '').trim())) : ''
     // 押した位置の印を、図の一部のように話してしまった文は使わない
-    return text && !MARK_WORDS.test(text) ? [{ text, box: toBox(o?.box, size) }] : []
+    if (!text || MARK_WORDS.test(text) || (noTimes && TIME_SPAN.test(text)) || (BOTH_WAYS.test(text) && !BOTH_WAYS.test(source))) return []
+    return [{ text, box: toBox(o?.box, size) }]
   })
 }
+
+/**
+ * 時刻をマスで表した表の説明を、図の中の字だけから作る。塗ったマスの時刻や切り替わる理由は、AI が何度も読み違えるので言わない。
+ * 行の名前と見出しの長さ、マスの中の言葉の付いた字、右端の列の値を言う。言えることが少なければ null（AI の説明を使う）。
+ * 入りきらない表は、下に続きを書くことがある。目盛りの行がもう一度出てきたら、そこで分け、行の名前は上の表のものを使う
+ */
+export function timeTableSteps(all: PageLine[][], names: string[] = []): Step[] | null {
+  const next = all.findIndex((row, i) => i > 0 && isTicks(row))
+  const rows = next < 0 ? all : all.slice(0, next)
+  const BARE = /^[\d.\s]*$/
+  const clean = (t: string) => t.replace(/[●○•]/g, ' ').replace(/\s+/g, ' ').trim()
+  const head = clean(rows[0].map((w) => w.text).join(' '))
+  const column = /([^\s\d・.…]+)$/.exec(head)?.[1] ?? ''
+  const named = names.length === 0 && !/^\d/.test(head)
+  const lines = rows.slice(1).flatMap((row, i) => {
+    let cells = row.map((w) => clean(w.text)).filter(Boolean)
+    // 凡例（「●:到着」）
+    if (cells.length === 0 || /^[:：]/.test(cells[0])) return []
+    let result = ''
+    if (column) {
+      // 右端の値が、間のマスの数字と 1 つにつながって取り出されていることがある。式なら、答えだけにする
+      result = /(\d+(?:\.\d+)?)$/.exec(cells[cells.length - 1])?.[1] ?? cells[cells.length - 1]
+      cells = cells.slice(0, -1)
+    }
+    let name = names[i] ?? `${i + 1}行目`
+    let length = ''
+    if (named && cells.length > 0) {
+      const m = /^([^(（]+?)\s*[(（]\s*([^:：()（）]+)[:：]\s*([^()（）]+)[)）]\s*(.*)$/.exec(cells[0])
+      name = m ? m[1] : cells[0].split(' ')[0]
+      length = m ? `${m[2]}${m[3]}` : ''
+      cells = [m ? m[4] : cells[0].split(' ').slice(1).join(' '), ...cells.slice(1)]
+    }
+    const parts = cells.flatMap((x) => x.split(' ')).filter(Boolean)
+    const box = { left: Math.min(...row.map((w) => w.left)), top: Math.min(...row.map((w) => w.top)), right: Math.max(...row.map((w) => w.right)), bottom: Math.max(...row.map((w) => w.bottom)) }
+    // 言葉の付いていない数字だけなら、何の数字か分からないので言わない
+    return [{ name, length, parts: parts.some((x) => !BARE.test(x)) ? parts : [], result, box }]
+  })
+  if (lines.length < 2) return null
+  const rest = next < 0 ? [] : timeTableSteps(all.slice(next), all.slice(next + 1).length === lines.length ? lines.map((l) => l.name) : [])
+  if (!rest) return null
+  if (rest.length > 0) rest[0] = { ...rest[0], text: `表の続きです。${rest[0].text}` }
+  const around = {
+    left: Math.min(...lines.map((l) => l.box.left)),
+    top: Math.min(...lines.map((l) => l.box.top)),
+    right: Math.max(...lines.map((l) => l.box.right)),
+    bottom: Math.max(...lines.map((l) => l.box.bottom)),
+  }
+  const steps: Step[] = []
+  const plain = lines.filter((l) => l.length && l.parts.length === 0)
+  if (plain.length > 0) steps.push({ text: `${plain.map((l) => `${l.name}は${l.length}`).join('、')}です。`, box: around })
+  for (const l of lines) if (l.parts.length > 0) steps.push({ text: `${l.name}は${l.length && `${l.length}で、`}左から順に、${l.parts.join('、')}です。`, box: l.box })
+  const results = lines.filter((l) => l.result)
+  if (results.length > 0) {
+    const right = Math.max(...rows.flat().map((w) => w.right))
+    steps.push({ text: `右端の${column}は、${results.map((l) => `${l.name}が${l.result}`).join('、')}です。`, box: { ...around, left: Math.max(around.left, right - 0.2), right } })
+  }
+  steps.push(...rest)
+  return steps.length > 0 ? steps : null
+}
+
+const JAPANESE = /[\u3040-\u30ff\u3400-\u9fff]/g
+const japanese = (s: string) => s.match(JAPANESE)?.length ?? 0
+
+/** 折り返した行をつなげて、1 つの文にする（吹き出しや枠の中の文は、行ごとに分かれて取り出される） */
+function paragraphs(words: PageLine[]): PageLine[] {
+  const out: (PageLine & { height: number })[] = []
+  for (const w of [...words].sort((a, b) => a.top - b.top)) {
+    const height = w.bottom - w.top
+    const above = out.find(
+      (o) =>
+        w.top > o.top && w.top - o.bottom < height * 0.6 && Math.abs(o.height - height) < height * 0.2 && w.left < o.right && w.right > o.left &&
+        // 同じ枠の文は、左か中央がそろっている
+        (Math.abs(w.left - o.left) < 0.03 || Math.abs(w.left + w.right - o.left - o.right) < 0.04) &&
+        !/[。．!！?？]\s*$/.test(o.text) && !/^\s*[•・●○■①-⑳]/.test(w.text),
+    )
+    if (!above) out.push({ ...w, height })
+    else {
+      above.text += w.text
+      above.left = Math.min(above.left, w.left)
+      above.right = Math.max(above.right, w.right)
+      above.bottom = Math.max(above.bottom, w.bottom)
+      above.formula ||= w.formula
+    }
+  }
+  return out
+}
+
+/** 文として終わっていない切れはし（助詞や読点で終わる・助詞で始まる）と、凡例の札（「:待機中」） */
+const FRAGMENT = /(?:[、,，をがにはのとでも:：]|から|まで|より|により)\s*$|^\s*(?:[:：=→⇒)）、,，。]|を|が|により)/
+
+/**
+ * 図の中に文として書かれているのに、説明 told に出てこなかった言葉を、最後に言う文にする。
+ * 図の中の行は本文としては読まないので、説明で落とすと、だれにも読まれなくなる
+ */
+export function untold(words: PageLine[], told: string): Step[] {
+  const plain = (s: string) => s.replace(/[\s、。，．,.「」『』()（）!！?？:：・•→]/g, '')
+  const said = plain(told)
+  const left = paragraphs(words).filter((w) => {
+    const own = plain(w.text)
+    // プログラムの行は、読む順のほうで読む
+    if (w.formula || japanese(w.text) < 8 || /[;{}]/.test(w.text) || FRAGMENT.test(w.text)) return false
+    // 目盛りや表のマスを 1 行に並べたもの（「0 1 2 3 …」）は、聞いても分からない
+    if (japanese(w.text) < own.length * 0.6 || (w.text.match(/\d+/g)?.length ?? 0) >= 4) return false
+    // 「横取り（プリエンプション）」は、かっこの前の言葉を言っていれば、もう伝わっている
+    const head = plain(w.text.replace(/[(（].*$/, ''))
+    if (head.length >= 2 && head.length < own.length && said.includes(head)) return false
+    let hit = 0
+    for (let i = 0; i + 2 <= own.length; i++) if (said.includes(own.slice(i, i + 2))) hit++
+    return hit / (own.length - 1) < 0.4
+  })
+  if (left.length === 0 || left.length > 4) return []
+  const box = {
+    left: Math.min(...left.map((w) => w.left)),
+    top: Math.min(...left.map((w) => w.top)),
+    right: Math.max(...left.map((w) => w.right)),
+    bottom: Math.max(...left.map((w) => w.bottom)),
+  }
+  return [{ text: `図の中には、ほかに、${left.map((w) => `「${w.text.replace(/^\s*[•・]\s*/, '').replace(/[。.．]\s*$/, '')}」`).join('、')}とあります。`, box }]
+}
+
+/** 選んだ範囲に描き足した四角のことを言っている、文の頭の言葉（「赤枠の中は、」）。続きは使える。「赤い四角は、」だけなら、図の中の赤い四角のこともあるので外さない */
+const MARK_FRAME = /^赤い?(?:(?:枠|四角)(?:の?[内中]|の範囲|の部分|で囲んだ[^、]{1,6})|枠)(?:は|では|には|の)、?/
 
 /** 画像に描き足した印（capture.ts）のことを言っている言葉 */
 const MARK_WORDS = /赤い?(?:丸|円|印)(?:の|が|は|で|を|に|付近)|指した(?:場所|位置|所)/
@@ -390,7 +542,7 @@ function toExplanation(raw: unknown, target: ExplainTarget, size: ImageSize): Ex
   const r = raw as Record<string, unknown>
   if (typeof r.summary !== 'string') return null
   const kind = FIGURE_KINDS.find((k) => k === r.kind) ?? 'other'
-  return { kind, summary: r.summary.trim(), bbox: figureBox(r.box, target, size) }
+  return { kind, summary: withoutCounts(plainSymbols(r.summary.replace(MARK_FRAME, '').trim())), bbox: figureBox(r.box, target, size) }
 }
 
 /** 返事の文字の部分を JSON として読む。途切れていたら null */
@@ -448,9 +600,25 @@ app.post('/api/explain', async (c) => {
   const size = { width: body.pageWidth, height: body.pageHeight }
   const startedAt = Date.now()
   const stop = new AbortController()
-  const prompt = buildExplainPrompt(body.target, size, typeof body.pageText === 'string' ? body.pageText.slice(0, 4000) : '')
+  const words = pageLines(body.words)
+  const pageText = typeof body.pageText === 'string' ? body.pageText.slice(0, 4000) : ''
+  const source = `${words.map((w) => w.text).join('\n')}\n${pageText}`
+  const schedule = body.target.type === 'rect' ? timeTable(words) : null
+  const noTimes = schedule !== null
+  /** 図の中の字だけから作れた説明。あれば、くわしい説明を AI に頼まない */
+  const ready = schedule && timeTableSteps(schedule)
+  const prompt = buildExplainPrompt(body.target, size, { pageText, words })
   const messages = (only: string): Anthropic.MessageParam[] => [
-    { role: 'user', content: [imageBlock(body.pageImage), imageBlock(body.detailImage), { type: 'text', text: prompt + only }] },
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: '1枚目（ページ全体）:' },
+        imageBlock(body.pageImage),
+        { type: 'text', text: body.target.type === 'rect' ? '2枚目（説明する図。これだけを説明する）:' : '2枚目（指した場所の拡大）:' },
+        imageBlock(body.detailImage),
+        { type: 'text', text: prompt + only },
+      ],
+    },
   ]
   const summarizing = client().messages.create(
     {
@@ -463,7 +631,7 @@ app.post('/api/explain', async (c) => {
     },
     { signal: stop.signal },
   )
-  const drafting = client().messages.stream(
+  const drafting = ready ? null : client().messages.stream(
     {
       model: model(),
       max_tokens: 8000,
@@ -478,16 +646,16 @@ app.post('/api/explain', async (c) => {
   const drafted: Step[] = []
   let onStep: () => void = () => undefined
   let firstStepMs = 0
-  drafting.on('text', (_delta, snapshot) => {
-    const steps = toSteps(finishedItems(snapshot, 'steps'), size)
+  drafting?.on('text', (_delta, snapshot) => {
+    const steps = toSteps(finishedItems(snapshot, 'steps'), size, source, noTimes)
     if (steps.length <= drafted.length) return
     firstStepMs ||= Date.now() - startedAt
     drafted.push(...steps.slice(drafted.length))
     onStep()
   })
-  const detailing = drafting.finalMessage()
+  const detailing = drafting?.finalMessage()
   // ひとことを待つ間に失敗しても、だれも受け取っていない例外にしない（あとで受け取る）
-  detailing.catch(() => undefined)
+  detailing?.catch(() => undefined)
   c.req.raw.signal.addEventListener('abort', () => stop.abort(), { once: true })
 
   // ひとことが作れなかったら（APIキーの間違いや混雑など）、ふつうのエラーとして返す
@@ -524,6 +692,13 @@ app.post('/api/explain', async (c) => {
       await send({ type: 'done', kind, summary, bbox, steps: [] })
       return
     }
+    if (ready || !detailing) {
+      const steps = ready ?? []
+      for (const step of steps) await send({ type: 'step', ...step })
+      console.log(`[explain] summary ${summaryMs}ms / 図の中の字だけで説明 ${steps.length}文 ${kind}`)
+      await send({ type: 'done', kind, summary, bbox, steps })
+      return
+    }
     let sent = 0
     let sending = Promise.resolve()
     onStep = () => {
@@ -536,7 +711,12 @@ app.post('/api/explain', async (c) => {
     try {
       const response = await detailing
       await sending
-      const steps = toSteps((parseReply(response) as Record<string, unknown> | null)?.steps, size)
+      const steps = toSteps((parseReply(response) as Record<string, unknown> | null)?.steps, size, source, noTimes)
+      if (steps.length > 0) {
+        const left = untold(words, [summary, ...steps.map((s) => s.text), body.pageText ?? ''].join(''))
+        for (const step of left) await send({ type: 'step', ...step })
+        steps.push(...left)
+      }
       console.log(
         `[explain] summary ${summaryMs}ms / step1 ${firstStepMs}ms / done ${Date.now() - startedAt}ms ${body.target.type} ${kind} model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
       )
@@ -555,7 +735,8 @@ app.post('/api/explain', async (c) => {
  * ページ全体の画像から、図（線や矢印で描いた図・グラフ・表・写真など）の範囲と、ページの要点のひとことを答えさせる。
  * ↓で順に読むとき、図の中のラベルをばらばらに読まず、図をまとめて説明するのに使う。
  * lines（PDF から取り出した行の一覧）を渡すと、図の部品になっている行の番号（0 から）も labels に入れる。
- * 返事: { figures: [{ kind, box, labels }], summary }（box はページに対する 0〜1 の割合）
+ * 読む順（reading）と題（title）も、行の番号で答えさせる。
+ * 返事: { figures: [{ kind, box, labels }], summary, title: number[], reading: ({ figure } | { lines })[] }（box はページに対する 0〜1 の割合。番号は 0 から）
  */
 app.post('/api/figures', async (c) => {
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
@@ -563,7 +744,10 @@ app.post('/api/figures', async (c) => {
     return c.json({ error: 'リクエストの形式が正しくありません。' }, 400)
   }
   const size = { width: body.pageWidth, height: body.pageHeight }
-  const lines = pageLines(body.lines)
+  const given = pageLines(body.lines)
+  // 左右の段の行が高さの順に混ざっていると、「9-13」のような番号の範囲に、隣の段の行が入る。段ごとに並べ直して番号を付ける
+  const order = columnOrder(given)
+  const lines = order.map((n) => given[n])
   const startedAt = Date.now()
   try {
     const response = await client().messages.create(
@@ -582,32 +766,174 @@ app.post('/api/figures', async (c) => {
       },
       { signal: c.req.raw.signal },
     )
-    if (response.stop_reason === 'refusal') return c.json({ figures: [], summary: '' })
+    if (response.stop_reason === 'refusal') return c.json({ figures: [], summary: '', title: [], reading: [] })
     const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
-    let parsed: { figures?: unknown; summary?: unknown } = {}
+    let parsed: { figures?: unknown; summary?: unknown; title?: unknown; reading?: unknown } = {}
     try {
-      parsed = JSON.parse(json) as { figures?: unknown; summary?: unknown }
+      parsed = JSON.parse(json) as typeof parsed
     } catch {
       console.error('[figures] 返事の形が正しくありません:', json.slice(0, 200))
       return c.json({ error: '図の範囲を取れませんでした。' }, 502)
     }
-    const figures = Array.isArray(parsed.figures)
-      ? parsed.figures.flatMap((f: unknown) => {
+    const found = Array.isArray(parsed.figures)
+      ? parsed.figures.map((f: unknown): FoundFigure | null => {
           const o = f as Record<string, unknown> | null
           const box = toBox(o?.box, size)
-          return box ? [{ kind: typeof o?.kind === 'string' ? o.kind : 'other', box, labels: lineNumbers(o?.labels, lines.length) }] : []
+          return box && { kind: typeof o?.kind === 'string' ? o.kind : 'other', box, labels: lineNumbers(o?.labels, lines.length) }
         })
       : []
+    const { figures, numbers } = distinctFigures(found)
     console.log(
       `[figures] ${Date.now() - startedAt}ms ${figures.length}個 model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
     )
     const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : ''
-    return c.json({ figures, summary })
+    const labels = new Set(figures.flatMap((f) => (f.kind === 'formula' ? [] : f.labels)))
+    const title = titleLines(parsed.title, lines)
+    const reading = titleFirst(readingOrder(parsed.reading, numbers, lines.length, labels), title, lines)
+    // 番号を、受け取った一覧の番号に戻す
+    const back = (ns: number[]) => ns.map((n) => order[n])
+    return c.json({
+      figures: figures.map((f) => ({ ...f, labels: back(f.labels) })),
+      summary,
+      title: back(title),
+      reading: reading.map((r) => ('lines' in r ? { lines: back(r.lines) } : r)),
+    })
   } catch (error) {
     if (c.req.raw.signal.aborted) return c.body(null, 204)
     return c.json(...apiErrorResponse('figures', error))
   }
 })
+
+type FoundFigure = { kind: string; box: Box; labels: number[] }
+type ReadingPart = { figure: number } | { lines: number[] }
+
+/** b のうち、a に重なっている割合 */
+function insideRatio(b: Box, a: Box): number {
+  const w = Math.min(a.right, b.right) - Math.max(a.left, b.left)
+  const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)
+  return w > 0 && h > 0 ? (w * h) / ((b.right - b.left) * (b.bottom - b.top)) : 0
+}
+
+/**
+ * 同じ図を 2 回答えたり、図の一部（凡例・吹き出し）を別の図としても答えたりしたものを、1 つにまとめる（同じ説明を 2 回聞かせないため）。
+ * numbers は、答えの中の図の番号（1 から）→ 返す一覧の番号（0 から）
+ */
+export function distinctFigures(found: (FoundFigure | null)[]): { figures: FoundFigure[]; numbers: Map<number, number> } {
+  const figures: FoundFigure[] = []
+  const numbers = new Map<number, number>()
+  found.forEach((f, i) => {
+    if (!f) return
+    const at = figures.findIndex((o) => (o.kind === 'formula') === (f.kind === 'formula') && Math.max(insideRatio(f.box, o.box), insideRatio(o.box, f.box)) > 0.75)
+    if (at < 0) {
+      numbers.set(i + 1, figures.push(f) - 1)
+      return
+    }
+    const o = figures[at]
+    const big = insideRatio(f.box, o.box) >= insideRatio(o.box, f.box) ? o : f
+    const box = { left: Math.min(o.box.left, f.box.left), top: Math.min(o.box.top, f.box.top), right: Math.max(o.box.right, f.box.right), bottom: Math.max(o.box.bottom, f.box.bottom) }
+    figures[at] = { kind: big.kind, box, labels: [...new Set([...o.labels, ...f.labels])] }
+    numbers.set(i + 1, at)
+  })
+  return { figures, numbers }
+}
+
+/** 文とみなす行の、かな・漢字の数 */
+const SENTENCE_CHARS = 8
+/** 文の行がこれより少ない所は、図や式の部品が並んでいるだけなので、段とはみなさない */
+const SENTENCE_SHARE = 0.15
+
+/**
+ * 行を、左右の段ごとにまとめて並べた順（番号の並び）。一覧は高さの順なので、段組みのページでは左右の行が交互になっている。
+ * 段とみなすのは、どの行もまたがない縦の空きの両側に、文の行が 2 つ以上ずつ並んでいる所だけ（式の部品や、項目名と値の並びは動かさない）
+ */
+export function columnOrder(lines: PageLine[]): number[] {
+  const arrange = (ns: number[]): number[] => {
+    let best: { run: number[]; x: number } | null = null
+    for (let x = 0.25; x <= 0.75; x += 0.01) {
+      let run: number[] = []
+      const runs = [run]
+      for (const n of ns) {
+        if (lines[n].left < x && lines[n].right > x) runs.push((run = []))
+        else run.push(n)
+      }
+      for (const r of runs) {
+        const texts = r.filter((n) => japanese(lines[n].text) >= SENTENCE_CHARS)
+        const onLeft = texts.filter((n) => lines[n].right <= x).length
+        if (onLeft >= 2 && texts.length - onLeft >= 2 && texts.length >= r.length * SENTENCE_SHARE && r.length > (best?.run.length ?? 0)) best = { run: r, x }
+      }
+    }
+    if (!best) return ns
+    const { run, x } = best
+    const from = ns.indexOf(run[0])
+    return [
+      ...arrange(ns.slice(0, from)),
+      ...arrange(run.filter((n) => lines[n].right <= x)),
+      ...arrange(run.filter((n) => lines[n].right > x)),
+      ...arrange(ns.slice(from + run.length)),
+    ]
+  }
+  return arrange(lines.map((_, n) => n).sort((a, b) => lines[a].top - lines[b].top || a - b))
+}
+
+/** 番号の代わりに、題の文字を答えていたら（「練習4-5」など。そのまま番号とみなすと、4〜5 行目になる）、その字の行 */
+function linesNamed(raw: string, lines: PageLine[]): number[] {
+  const plain = (s: string) => s.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '')
+  const name = plain(raw)
+  return lines.flatMap((l, n) => (l.top < 0.3 && plain(l.text).length >= 2 && name.includes(plain(l.text)) ? [n] : []))
+}
+
+/** 題の行。題と本文をまとめて答えていたら、箇条書きや文の手前まで */
+export function titleLines(raw: unknown, lines: PageLine[]): number[] {
+  const title = typeof raw === 'string' && /\p{L}/u.test(raw) ? linesNamed(raw, lines) : lineRange(raw, lines.length)
+  const body = title.findIndex((n, i) => i > 0 && /^\s*[•・●○■①-⑳]|[。．.]\s*$/.test(lines[n].text))
+  return body < 0 ? title : title.slice(0, body)
+}
+
+/** 題を最初に読む。題をほかの行とまとめて答えていたら、題だけを取り出す */
+function titleFirst(reading: ReadingPart[], title: number[], lines: PageLine[]): ReadingPart[] {
+  // ページの上のほうにないものは、題の答え間違いかもしれないので動かさない
+  if (title.length === 0 || reading.length === 0 || title.some((n) => lines[n].top > 0.25)) return reading
+  const rest = reading.flatMap((r): ReadingPart[] => {
+    if (!('lines' in r)) return [r]
+    const own = r.lines.filter((n) => !title.includes(n))
+    return own.length ? [{ lines: own }] : []
+  })
+  return [{ lines: title }, ...rest]
+}
+
+/** 「3」「5-8」「2,4-6」のような行の番号（1 から）を、0 からの番号の並びにする */
+export function lineRange(raw: unknown, count: number): number[] {
+  if (typeof raw !== 'string') return []
+  const out = new Set<number>()
+  for (const m of raw.matchAll(/(\d+)(?:\s*[-–~〜]\s*(\d+))?/g)) {
+    const from = Number(m[1])
+    const to = Math.min(count, Number(m[2] ?? m[1]))
+    for (let n = Math.max(1, from); n <= to; n++) out.add(n - 1)
+  }
+  return [...out]
+}
+
+/**
+ * 読む順の答え（["1-2", "F1", "5"] など）を確かめて整える。同じ行と同じ図は、先に出てきた 1 回だけにする。
+ * 本文の行の範囲に、図の部品の行 labels が挟まっていたら、部品のほうは除く（図の説明で話す）
+ */
+export function readingOrder(raw: unknown, figures: Map<number, number>, count: number, labels: Set<number> = new Set()): ReadingPart[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const fresh = (key: string) => !seen.has(key) && Boolean(seen.add(key))
+  return raw.flatMap((r: unknown): ReadingPart[] => {
+    if (typeof r !== 'string') return []
+    const f = /^\s*F\s*(\d+)/i.exec(r)
+    if (f) {
+      const figure = figures.get(Number(f[1]))
+      return figure !== undefined && fresh(`F${figure}`) ? [{ figure }] : []
+    }
+    const all = lineRange(r, count)
+    const own = all.some((n) => !labels.has(n)) ? all.filter((n) => !labels.has(n)) : all
+    const lines = own.filter((n) => fresh(String(n)))
+    return lines.length ? [{ lines }] : []
+  })
+}
 
 // ---------- 声で質問 ----------
 
@@ -813,7 +1139,7 @@ app.post('/api/math', async (c) => {
     const used = new Set<number>()
     const items = (Array.isArray(parsed.items) ? parsed.items : []).flatMap((r: unknown) => {
       const o = r as Record<string, unknown> | null
-      const text = typeof o?.text === 'string' ? o.text.trim() : ''
+      const text = typeof o?.text === 'string' ? withoutRemarks(spacedTex(o.text.trim())) : ''
       // 2 つのまとまりに入った行は、先のほうのものとする
       const own = lineNumbers(o?.lines, lines.length).filter((n) => !used.has(n))
       if (!text || own.length === 0) return []
@@ -827,6 +1153,152 @@ app.post('/api/math', async (c) => {
   } catch (error) {
     if (c.req.raw.signal.aborted) return c.body(null, 204)
     return c.json(...apiErrorResponse('math', error))
+  }
+})
+
+// ---------- 式・コードを意味で読む ----------
+
+/** 「p^\\topx」のように、転置の印に次の字をくっつけて書いたもの（知らない命令になり、読めない）を離す */
+const spacedTex = (s: string) => s.replace(/\\(top|intercal)(?=[A-Za-z])/g, '\\$1 ')
+
+/** 番号の付いた記号（「x[n]」「\hat{w}_0[t-1]」）。1 つ目が記号、2 つ目が番号 */
+const INDEXED = /^\s*((?:\\hat\{[A-Za-z]\}|[A-Za-z])(?:_(?:[A-Za-z0-9]|\{[^{}]*\}))?)\s*\[([^[\]]{1,8})\]\s*$/
+
+/** 確率を 1 つだけ書いたもの（「\Pr(A|B)」「P(y) = 0.3」）。1 が中身、2 が条件、3 が値 */
+const PROBABILITY = /^\s*(?:\\Pr|\\(?:mathrm|text)\{Pr?\}|Pr|P)\s*(?:\\left)?\(([^()|]+?)(?:(?:\\mid|\\middle\||\|)([^()|]+?))?(?:\\right)?\)\s*(?:=\s*(\d+(?:\.\d+)?)\s*)?$/
+/** $ で囲まずに書いた条件付き確率 */
+const BARE_PROBABILITY = /(?<![A-Za-z\\$])Pr?\(([^()|$、。]{1,24})\|([^()|$、。]{1,24})\)/g
+
+/** 確率の中身を、声の文に入れる形にする。日本語はそのまま、記号は $ で囲む。「s_1 → s_2」は「s_1 から s_2 と進む」 */
+function event(tex: string): string {
+  const plain = tex.replace(/\\(?:text|mathrm|textbf)\s*\{([^{}]*)\}/g, '$1').trim()
+  const steps = plain.split(/\s*(?:\\(?:rightarrow|to)(?![A-Za-z])|→)\s*/)
+  const one = (s: string) => (/^[\u3040-\u30ff\u3400-\u9fff]+$/.test(s) ? s : `$${s}$`)
+  return steps.length > 1 ? `${one(steps[0])} から ${steps.slice(1).map(one).join('、')} と進む` : one(plain)
+}
+
+/**
+ * 「$\Pr(A|B)$」を「$B$ のときの $A$ の確率」にする（「ピーアール かっこ A、縦棒、B とじ」では、何の確率か分からない）。
+ * 指示しても記号のまま書いてくることがあるので、ここで必ず直す
+ */
+export function plainProbability(say: string): string {
+  return say
+    .split(/(\$[^$]+\$)/)
+    .map((part) => (part.startsWith('$') ? part : part.replace(BARE_PROBABILITY, (_, a: string, b: string) => `$P(${a}|${b})$`)))
+    .join('')
+    .replace(/\$([^$]+)\$/g, (whole, tex: string) => {
+      const m = PROBABILITY.exec(tex)
+      if (!m) return whole
+      const [, what, given, value] = m
+      // いくつも並んだ条件は、短い言葉にならない
+      if (/[,=]/.test(given ?? '') || /\\(?:l|c)?dots/.test(tex)) return whole
+      const when = given === undefined ? '' : event(given).endsWith('と進む') ? `${event(given)}ときの ` : `${event(given)} のときの `
+      return `${when}${event(what)} の確率${value ? `は ${value} ` : ''}`
+    })
+    .replace(/の確率\s*(?:の|という|である)?\s*確率/g, 'の確率')
+}
+
+/**
+ * 意味で読む文の中の「$x[n]$」を、「$n$ 番目の $x$」にする（1 字ずつ「角かっこ n とじ」と読むと、文が追えない）。
+ * 番号が 1 種類だけの文では、番号を言うのは 1 回だけにする。ベクトルの太字の印も、声には出ないので外す
+ */
+export function plainSymbols(told: string): string {
+  const say = spacedTex(told)
+  // 「〜のとき〜になる確率 $\Pr(A|B)$ です」のように、言葉で言ったあとに付け足した記号は、もう一度は言わない
+  const once = say.replace(/(確率|回数)\s*\$\s*(?:\\Pr|[A-Z])\s*\([^$=]*\)\s*\$\s*/g, '$1')
+  const plain = plainProbability(once).replace(/\$([^$]+)\$/g, (_, tex: string) => '$' + tex.replace(/\\(?:mathbf|boldsymbol|bm)\s*\{([^{}]*)\}/g, '$1') + '$')
+  const indexes = new Set([...plain.matchAll(/\$([^$]+)\$/g)].flatMap((m) => INDEXED.exec(m[1])?.[2].trim() ?? []))
+  let said = false
+  return plain.replace(/(番目の\s*)?\$([^$]+)\$/g, (whole, before: string | undefined, tex: string) => {
+    const m = INDEXED.exec(tex)
+    if (!m) return whole
+    const again = said && indexes.size === 1
+    said = true
+    const name = '$' + m[1] + '$'
+    // 「s[t]」の t は、何番目かではなく時刻のことが多い
+    if (/^[tT](?:\s*[-+]\s*\d)?$/.test(m[2].trim())) return before ? before + name : again ? name : '時刻 $' + m[2].trim() + '$ の ' + name
+    return before ? before + name : again ? name : '$' + m[2].trim() + '$ 番目の ' + name
+  })
+}
+
+/** 一覧の項目を確かめる。1 つでもおかしければ、番号がずれないよう、全体を使わない */
+function gistItems(raw: unknown): GistItem[] {
+  if (!Array.isArray(raw) || raw.length > 40) return []
+  const items = raw.flatMap((r: unknown): GistItem[] => {
+    const o = r as Record<string, unknown> | null
+    if (typeof o?.text !== 'string' || !o.text || (o.kind !== 'formula' && o.kind !== 'code' && o.kind !== 'text')) return []
+    if (!isUnit(o.left) || !isUnit(o.top) || !isUnit(o.right) || !isUnit(o.bottom)) return []
+    return [{ kind: o.kind, text: o.text.slice(0, 3000), left: o.left, top: o.top, right: o.right, bottom: o.bottom }]
+  })
+  return items.length === raw.length ? items : []
+}
+
+/**
+ * 「$x = (a, b, c)^\top$」は縦のベクトルのこと。「a から c を縦に並べたベクトルを転置したもの」と言うと、横のベクトルになってしまう。
+ * 指示しても直らないので、転置の言葉のほうを外す
+ */
+export function uprightVector(text: string, say: string): string {
+  if (!/\)\s*\^\s*\{?\s*(?:\\top|\\intercal|[tT])(?![a-z])/.test(text)) return say
+  return say.replace(/(縦に並べた(?:縦|列)?(?:ベクトル|もの))(?:を転置した|の転置の?)(?:もの|ベクトル)?/g, '$1')
+}
+
+/** 文と式がつながった項目で、前置きの文だけを言い、式の話を落としたか。落としていれば、意味では読まず、記号どおりに読む */
+export function droppedFormula(item: Pick<GistItem, 'kind' | 'text'>, say: string): boolean {
+  if (item.kind !== 'formula' || !/\$[^$]*=[^$]*\$/.test(item.text) || /[$\dA-Za-z０-９]/.test(say)) return false
+  // 式の外の文とほぼ同じ長さしかなければ、式のことは言っていない（日本語だけで式の意味を言えていることもある）
+  const prose = item.text.replace(/\$[^$]*\$/g, '').trim()
+  return japanese(prose) >= 4 && say.length <= prose.length + 10
+}
+
+/**
+ * 順に読むときに、式と長いコードを、記号の代わりに意味で読むための文を作る。
+ * 返事: { says: string[] }（items と同じ並び。作れなかったものは空文字）
+ */
+app.post('/api/gist', async (c) => {
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+  const items = gistItems(body?.items)
+  if (!body || typeof body.pageImage !== 'string' || !isSize(body.pageWidth) || !isSize(body.pageHeight) || items.length === 0) {
+    return c.json({ error: 'リクエストの形式が正しくありません。' }, 400)
+  }
+  const size = { width: body.pageWidth, height: body.pageHeight }
+  const startedAt = Date.now()
+  try {
+    const response = await client().messages.create(
+      {
+        model: model(),
+        max_tokens: 6000,
+        thinking: thinkingOn() ? { type: 'adaptive' } : { type: 'disabled' },
+        output_config: { effort: effort(), format: { type: 'json_schema', schema: GIST_SCHEMA } },
+        system: GIST_SYSTEM_PROMPT,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              imageBlock(body.pageImage),
+              { type: 'text', text: buildGistPrompt(size, items, typeof body.pageText === 'string' ? body.pageText.slice(0, 4000) : '') },
+            ],
+          },
+        ],
+      },
+      { signal: c.req.raw.signal, timeout: AI_LONG_TIMEOUT_MS },
+    )
+    const says = items.map(() => '')
+    const parsed = response.stop_reason === 'refusal' ? null : (parseReply(response) as { items?: unknown } | null)
+    for (const r of Array.isArray(parsed?.items) ? parsed.items : []) {
+      const o = r as Record<string, unknown> | null
+      if (typeof o?.say === 'string' && Number.isInteger(o.number) && items[(o.number as number) - 1]) {
+        const n = (o.number as number) - 1
+        const say = o.say.replace(/。{2,}/g, '。').trim()
+        if (!droppedFormula(items[n], say)) says[n] = items[n].kind === 'code' ? say : plainSymbols(uprightVector(items[n].text, say))
+      }
+    }
+    console.log(
+      `[gist] ${Date.now() - startedAt}ms ${says.filter(Boolean).length}/${items.length}個 model=${response.model} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
+    )
+    return c.json({ says })
+  } catch (error) {
+    if (c.req.raw.signal.aborted) return c.body(null, 204)
+    return c.json(...apiErrorResponse('gist', error))
   }
 })
 

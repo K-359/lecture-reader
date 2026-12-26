@@ -4,6 +4,7 @@ import {
   explainAt,
   readAt,
   type AskTurn,
+  type ExplainContext,
   type ExplainStep,
   type ExplainSummary,
   type ExplainTarget,
@@ -12,6 +13,7 @@ import {
 } from './lib/api'
 import { pageHasMath, pageMath, pageMathIfReady, readRegion } from './lib/pageMath'
 import { showMarked } from './lib/mathText'
+import { gistFor, isSaid, pageGists } from './lib/gists'
 import { startRecording, toWav16k, transcribe, type Recording } from './lib/voiceInput'
 import { LOGIN_OK_EVENT, LOGIN_REQUIRED_EVENT, messageOf } from './lib/apiFetch'
 import { captureAround, capturePage, captureRegion } from './lib/capture'
@@ -46,10 +48,10 @@ import { LiveSteps } from './lib/liveSteps'
 import { displayText, hitSegments, joinSegments, type Segment } from './lib/segments'
 import { useHoldRepeat } from './lib/useHoldRepeat'
 import { needsAiReading } from './lib/speechText'
-import { anchorOf, bounds, locate, pageContent, textOf, trimToOutsideFigures, withOverview, withRows, type ReadingItem } from './lib/readingOrder'
+import { anchorOf, bounds, locate, pageContent, partsOf, startsWithTitle, textOf, trimToOutsideFigures, withOverview, withRows, type ReadingItem } from './lib/readingOrder'
 import { TABLE_WAIT_MS, tableRows, tableRowsIfReady } from './lib/tableRows'
 import { pageFigures, pageFiguresForStep, pageFiguresIfKnown, pageFiguresIfReady } from './lib/pageFigures'
-import { findTextAt, pageHasText, prefetchText, type Box, type TextHit } from './lib/textLayer'
+import { findTextAt, pageHasText, pageLines, prefetchText, type Box, type TextHit } from './lib/textLayer'
 import './App.css'
 
 type Status =
@@ -87,6 +89,10 @@ const SAVED_WAIT_MS = 60
 const MATH_PREFETCH_MS = 600
 /** ▼▲ を押したとき、式の書き起こしをこれ以上は待たない */
 const STEP_MATH_WAIT_MS = 8000
+/** 式を意味で読む文ができるのを待つ時間。間に合わなければ、記号どおりに読む */
+const GIST_WAIT_MS = 6000
+/** 題のないページで、読み始める前に、読む順が分かるのを待つ時間 */
+const START_WAIT_MS = 2500
 
 /** これより動かしたらクリックではなく範囲選択とみなす（CSS ピクセル） */
 const DRAG_THRESHOLD = 10
@@ -433,7 +439,15 @@ export default function App() {
    * box は読んだまとまりの1行目の範囲（anchorOf）か、押した場所（大きさ 0 の範囲）か、囲んだ範囲。
    * 図が分かって並びが組み直されても位置で探せるよう、番号ではなく範囲で覚える
    */
-  const cursorRef = useRef<{ pageNumber: number; box: Box } | null>(null)
+  const cursorRef = useRef<{ pageNumber: number; box: Box; line?: string } | null>(null)
+  /**
+   * ページの始めから順に読んでいるとき、もう読んだもの（partsOf の名前）。最初のまとまりは、AI の答えた順番が届く前に読み始めるので、
+   * 順番が届いて並びが変わっても、飛ばしたり、もう一度読んだり、同じ所をくり返したりしないように覚えておく。
+   * overviewAfter: 題のないページで、最初のまとまりのあとに要点を言うことにしたときの、そのまとまりの範囲
+   */
+  const readRef = useRef<{ pageNumber: number; parts: Set<string>; steps: number; overviewAfter?: Box } | null>(null)
+  /** すぐ前に、意味で読んだ文か要点。次のまとまりが同じ中身なら、通して読むときは飛ばす */
+  const saidRef = useRef('')
   /** ↓↑を続けて押したとき、前の押下の位置が決まってから次を決める */
   const navRef = useRef<Promise<void>>(Promise.resolve())
   /** 止める・押して読む・別の PDF を開くたびに増やす。それより前に押した ▼▲ を見分ける */
@@ -706,6 +720,11 @@ export default function App() {
       void pageHasMath(page).then((has) => {
         if (has) void pageMath(page, docId, page.pageNumber)
       })
+      // ページを通して読むなら、読む順と、式を意味で読む文も用意しておく
+      if (autoReadRef.current) {
+        void pageFigures(page, docId, page.pageNumber)
+        void pageGists(page, docId, page.pageNumber)
+      }
     }, MATH_PREFETCH_MS)
     return () => clearTimeout(timer)
   }, [page, docId, flipping])
@@ -1168,8 +1187,8 @@ export default function App() {
         summaryReady(sum)
       }
       try {
-        const pageText = textOf((await contentNow(p, pageNum)).items)
-        ex = await explainAt(images, target, controller.signal, onSummary, pageText, (step) => mine.add(step))
+        const context = await explainContext(p, (await contentNow(p, pageNum)).items, target)
+        ex = await explainAt(images, target, controller.signal, onSummary, context, (step) => mine.add(step))
       } catch (err) {
         if (controller.signal.aborted) {
           // 止めたので、書きかけの説明はもう届かない
@@ -1195,6 +1214,17 @@ export default function App() {
     const showing = detailGen === speakGenRef.current ? 'detail' : 'summary'
     setFigure(ex.steps.length > 0 ? { pageNumber: pageNum, box: ex.bbox, summary: ex.summary, steps: ex.steps, showing } : null)
     explainingRef.current = null
+  }
+
+  /** 図を説明するときの手がかり。図の中の字と位置、図の外の文 */
+  const explainContext = async (p: PDFPageProxy, items: ReadingItem[], target: ExplainTarget): Promise<ExplainContext> => {
+    const lines = target.type === 'rect' ? await pageLines(p).catch(() => []) : []
+    const words = lines.filter((l) => {
+      const x = (l.box.left + l.box.right) / 2
+      const y = (l.box.top + l.box.bottom) / 2
+      return target.type === 'rect' && x > target.left && x < target.right && y > target.top && y < target.bottom
+    })
+    return { pageText: textOf(items), words }
   }
 
   /** ページの読むものの並び。図の範囲と式の書き起こしは、もう分かっている分だけを使う（待たせない） */
@@ -1229,7 +1259,7 @@ export default function App() {
   }
 
   /** PDF の文字データから取り出したまとまりを読む。読んでいる行を光らせる */
-  const readHit = (hit: TextHit, startedAt: number, prefix = '') => {
+  const readHit = (hit: TextHit, startedAt: number, prefix = '', gist = '') => {
     setFigure(null)
     setMarker(null)
     setSelection(null)
@@ -1237,7 +1267,7 @@ export default function App() {
     // 式は、切れはしごとではなく全体を 1 つの枠で囲む
     setHighlights(hit.formula ? [bounds(hit.boxes)] : hit.boxes)
     setResult({ source: hit.formula ? 'ai' : 'pdf', ms: performance.now() - startedAt })
-    sayParts(hitSegments(hit, prefix), startedAt, readOn)
+    sayParts(hitSegments(hit, prefix, gist), startedAt, readOn)
   }
 
   /** 説明した図の、くわしい説明を読む。読んでいる文が話している部品を光らせる */
@@ -1562,6 +1592,7 @@ export default function App() {
   /** 「読むもの」を1つ読む。文字ならそのまま、画像なら AI に説明させる */
   const readItem = async (p: PDFPageProxy, pageNum: number, item: ReadingItem, prefix: string) => {
     const { controller, startedAt } = begin()
+    saidRef.current = item.type === 'overview' ? item.text : ''
     setMarker(null)
     setFigure(null)
     if (item.type === 'row') {
@@ -1586,7 +1617,11 @@ export default function App() {
       return
     }
     if (item.type === 'text' && (item.formula || !(item.garbled || item.math))) {
-      readHit(item, startedAt, prefix)
+      // 式と長いコードは、意味で読む（記号どおりの読みは、その式を押したときに読む）
+      const gist = await gistFor(p, docId, pageNum, item, GIST_WAIT_MS)
+      if (controller.signal.aborted) return
+      saidRef.current = gist
+      readHit(item, startedAt, prefix, gist)
       return
     }
     try {
@@ -1612,6 +1647,7 @@ export default function App() {
    */
   const prefetchExplanations = async (p: PDFPageProxy, n: number) => {
     const id = docId
+    void pageGists(p, id, n)
     const [info, math] = await Promise.all([pageFigures(p, id, n), pageMath(p, id, n)])
     const { items, figures, kinds } = await pageContent(p, info, math)
     // 表は、1行ずつ読む文も作っておく
@@ -1628,8 +1664,8 @@ export default function App() {
       let summaryReady: (s: ExplainSummary) => void = () => undefined
       const summary = new Promise<ExplainSummary>((resolve) => (summaryReady = resolve))
       const live = new LiveSteps()
-      const full = captureRegion(p, item.box)
-        .then((images) => explainAt(images, target, new AbortController().signal, summaryReady, textOf(items), (step) => live.add(step)))
+      const full = Promise.all([captureRegion(p, item.box), explainContext(p, items, target)])
+        .then(([images, context]) => explainAt(images, target, new AbortController().signal, summaryReady, context, (step) => live.add(step)))
         .then((ex) => {
           summaryReady(ex)
           live.finish(ex.steps)
@@ -1659,6 +1695,12 @@ export default function App() {
   ): Promise<{ items: ReadingItem[]; tables: Box[] } | null> => {
     const gen = speakGenRef.current
     let info = await pageFiguresIfReady(p, docId, n)
+    // 題のないページは、最初に何を読むかが位置だけでは決めにくい。少しだけ待つ
+    if (!info && !wait && !startsWithTitle((await pageContent(p)).items)) {
+      setStatus({ kind: 'reading' })
+      info = await pageFiguresIfReady(p, docId, n, START_WAIT_MS)
+      if (gen !== speakGenRef.current) return null
+    }
     if (!info && wait) {
       setStatus({ kind: 'reading' })
       info = await pageFiguresForStep(p, docId, n)
@@ -1681,7 +1723,20 @@ export default function App() {
     items = withRows(items, withRowsReady)
     // ページの要点は、タイトルの次に読む（タイトルを読んでいる間に AI から届く）
     // 題しかないページでは、要点も言わない
-    if (overviewRef.current && info?.summary && items.length > 1) items = withOverview(items, info.summary)
+    if (overviewRef.current && info?.summary && items.length > 1) {
+      const told = withOverview(items, info.summary, content.title)
+      const read = readRef.current?.pageNumber === n ? readRef.current : null
+      if (told[0].type !== 'overview' || !read || read.steps === 0) items = told
+      else {
+        // 要点がページの頭に来るのに、もう本文を読み始めていた。最初のまとまりを読んでいるところなら、それを読み終えてから言う
+        // （文の途中で切れているとき・もっと先まで進んでいるときは、途中に割り込むので言わない）
+        const cur = cursorRef.current
+        const first = cur && items[locate(items, cur.box, cur.line)]
+        if (read.steps === 1 && first?.type === 'text' && !/(?:[、,，をがはにのとで]|から|まで)\s*$/.test(first.formula?.text ?? first.text)) read.overviewAfter = first.boxes[0]
+        const after = read.overviewAfter ? locate(items, read.overviewAfter) : -1
+        if (after >= 0) items = [...items.slice(0, after + 1), told[0], ...items.slice(after + 1)]
+      }
+    }
     if (!alive()) return null
     return { items, tables }
   }
@@ -1689,6 +1744,7 @@ export default function App() {
   /** 順に読む場所を覚える。ページを通して読むときは、そのページの図の範囲を今のうちに聞いておく */
   const setCursor = (n: number, box: Box) => {
     cursorRef.current = { pageNumber: n, box }
+    readRef.current = null
     heardTextRef.current = ''
     if (autoReadRef.current && doc) {
       void getPage(doc, n)
@@ -1735,7 +1791,27 @@ export default function App() {
         items = got.items
       }
     }
-    let index = cur ? locate(items, cur.box) + dir : dir === 1 ? 0 : items.length - 1
+    let index = cur ? locate(items, cur.box, cur.line) + dir : dir === 1 ? 0 : items.length - 1
+    const read = readRef.current?.pageNumber === n ? readRef.current : null
+    const isRead = (item: ReadingItem) => {
+      const parts = partsOf(item)
+      return parts.filter((x) => read!.parts.has(x)).length > parts.length / 2
+    }
+    if (cur && dir === 1 && read) {
+      // 最初のまとまりを読んでいる間に順番が分かったときは、まだ読んでいない一番前のものへ
+      const first = read.steps === 1 ? items.findIndex((it) => it.type !== 'row' && !isRead(it)) : -1
+      if (first >= 0 && first < index) index = first
+      // 通して読むときは、もう読んだものを飛ばす（先に進めずに同じ所をくり返すことがないように）
+      if (samePage) {
+        for (let item = items[index]; item; item = items[index]) {
+          // すぐ前の説明が、次の行の話まで言い終えていたら、同じことを 2 回言わない
+          const repeated = item.type === 'text' && isSaid(saidRef.current, item)
+          if (repeated) for (const part of partsOf(item)) read.parts.add(part)
+          else if (item.type !== 'row' && !isRead(item)) break
+          index += 1
+        }
+      }
+    }
     // ページを通して読むときは、表の中の行は読まずに表の次へ進む（行が多い表で長く止まらないように）
     if (samePage) while (items[index]?.type === 'row') index += 1
     let turned = false
@@ -1776,7 +1852,15 @@ export default function App() {
       index = dir === 1 ? 0 : items.length - 1
     }
     if (!p) return // 読むものがあれば、ページは開けている
-    cursorRef.current = { pageNumber: n, box: anchorOf(items[index]) }
+    const chosen = items[index]
+    cursorRef.current = { pageNumber: n, box: anchorOf(chosen), line: chosen.type === 'text' ? chosen.lines[0] : undefined }
+    // ページの始めから読み始めたら、読んだものを覚えていく。前へ戻ったら、もう一度読めるように忘れる
+    if (dir === -1) readRef.current = null
+    else if (index === 0 && (!cur || turned)) readRef.current = { pageNumber: n, parts: new Set(), steps: 0 }
+    if (readRef.current?.pageNumber === n) {
+      for (const part of partsOf(chosen)) readRef.current.parts.add(part)
+      readRef.current.steps++
+    }
     heardTextRef.current = ''
     void prefetchExplanations(p, n).catch(() => undefined)
     if (turned) {
@@ -1787,7 +1871,7 @@ export default function App() {
     // ページを通して読むときは、次のまとまりの声を今のうちに作っておく
     const next = items[index + 1]
     if (autoReadRef.current && dir === 1 && next?.type === 'text' && !next.garbled) {
-      if (next.formula || !next.math) prepareParts(hitSegments(next))
+      if (next.formula || !next.math) void gistFor(p, docId, n, next, GIST_WAIT_MS).then((gist) => prepareParts(hitSegments(next, '', gist)))
     }
     if (autoReadRef.current && dir === 1 && next?.type === 'overview') prepareParts([{ text: next.text, box: null }])
     // 次が図なら、説明のひとことができしだい、その声も作っておく

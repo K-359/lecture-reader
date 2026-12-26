@@ -48,11 +48,22 @@ export type Explanation = ExplainSummary & {
   steps: ExplainStep[]
 }
 
+/** 図を説明するときの手がかり */
+export type ExplainContext = {
+  /** ページの文字。図の中の記号や値が何を表すかを確かめるのに使う */
+  pageText?: string
+  /** 図の中の字と、その範囲。数字や言葉を見間違えないように */
+  words?: PageLine[]
+}
+
 type ExplainLine =
   | ({ type: 'summary' } & ExplainSummary)
   | ({ type: 'step' } & ExplainStep)
   | ({ type: 'done' } & Explanation)
   | { type: 'error'; error: string }
+
+/** 式に印を付ける。AI が $ を付け忘れた短い式も含める */
+const markAll = (text: string) => markBareMath(markMath(text))
 
 /**
  * 図を説明させる。ひとこと（summary）が先に届いたら onSummary を呼び、くわしい説明は 1 文ごとに onStep を呼び、くわしい説明まで全部そろったら返す。
@@ -63,15 +74,14 @@ export async function explainAt(
   target: ExplainTarget,
   signal: AbortSignal,
   onSummary?: (s: ExplainSummary) => void,
-  /** ページの文字。図の中の記号や値が何を表すかを確かめるのに使う */
-  pageText = '',
+  context: ExplainContext = {},
   /** くわしい説明の 1 文が書けるたびに呼ぶ */
   onStep?: (step: ExplainStep) => void,
 ): Promise<Explanation> {
   const res = await apiFetch('/api/explain', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...images, target, pageText }),
+    body: JSON.stringify({ ...images, target, ...context, words: sendLines(context.words ?? []) }),
     signal: withTimeout(signal),
   })
   if (!res.ok || !res.body) {
@@ -90,10 +100,10 @@ export async function explainAt(
       buffer = buffer.slice(nl + 1)
       if (!line) continue
       const msg = JSON.parse(line) as ExplainLine
-      if (msg.type === 'summary') onSummary?.({ ...msg, summary: markMath(msg.summary) })
-      else if (msg.type === 'step') onStep?.({ text: markMath(msg.text), box: msg.box })
+      if (msg.type === 'summary') onSummary?.({ ...msg, summary: markAll(msg.summary) })
+      else if (msg.type === 'step') onStep?.({ text: markAll(msg.text), box: msg.box })
       else if (msg.type === 'done') {
-        return { ...msg, summary: markMath(msg.summary), steps: msg.steps.map((st) => ({ ...st, text: markMath(st.text) })) }
+        return { ...msg, summary: markAll(msg.summary), steps: msg.steps.map((st) => ({ ...st, text: markAll(st.text) })) }
       }
       else throw new Error(msg.error)
     }
@@ -103,9 +113,11 @@ export async function explainAt(
 
 /**
  * ページの図の範囲と、図の種類（figures と同じ並び。表は 'table'）と、ページの要点のひとこと。
- * labels: 図の部品になっている行（箱の中の字・軸の名前など）の範囲。図の説明に含まれるので、別には読まない
+ * labels: 図の部品になっている行（箱の中の字・軸の名前など）の範囲。図の説明に含まれるので、別には読まない。
+ * ownLabels: labels を図ごとに分けたもの（figures と同じ並び）。
+ * title: 題の行の範囲（題がなければ空）。reading: 読む順。文字は、続けて 1 つの文章として読む行の範囲、図は figures の番号
  */
-export type PageInfo = { figures: Box[]; kinds: string[]; summary: string; labels: Box[] }
+export type PageInfo = { figures: Box[]; kinds: string[]; summary: string; labels: Box[]; ownLabels?: Box[][]; title?: Box[]; reading?: ({ figure: number } | { lines: Box[] })[] }
 
 /** 式を含むまとまり。lines はまとまりを作っている行の範囲、text は書き起こし、say は声に出すときだけ使う文（なければ空） */
 export type MathItem = { lines: Box[]; text: string; say: string }
@@ -129,14 +141,20 @@ export async function findFigures(image: PageImage, lines: PageLine[] = [], sign
   const data = (await res.json().catch(() => ({}))) as {
     figures?: { box: Box; kind?: string; labels?: number[] }[]
     summary?: string
+    title?: number[]
+    reading?: ({ figure: number } | { lines: number[] })[]
     error?: string
   }
   if (!res.ok || !Array.isArray(data.figures)) throw new Error(data.error ?? '図の範囲を取れませんでした。')
+  const boxesOf = (numbers: number[] = []) => numbers.flatMap((n) => (lines[n] ? [lines[n].box] : []))
   return {
     figures: data.figures.map((f) => f.box),
+    title: data.title && boxesOf(data.title),
+    reading: (data.reading ?? []).map((r) => ('lines' in r ? { lines: boxesOf(r.lines) } : r)),
     kinds: data.figures.map((f) => f.kind ?? 'other'),
-    summary: typeof data.summary === 'string' ? markMath(data.summary) : '',
-    labels: data.figures.flatMap((f) => (f.labels ?? []).flatMap((n) => (lines[n] ? [lines[n].box] : []))),
+    summary: typeof data.summary === 'string' ? markAll(data.summary) : '',
+    labels: data.figures.flatMap((f) => boxesOf(f.labels)),
+    ownLabels: data.figures.map((f) => boxesOf(f.labels)),
   }
 }
 
@@ -157,6 +175,22 @@ export async function findMath(image: PageImage, lines: (PageLine & { formula: b
     const boxes = it.lines.flatMap((n) => (lines[n] ? [lines[n].box] : []))
     return boxes.length ? [{ lines: boxes, text: markBareMath(markMath(corrected(it.text).replace(/^\s*[•・●○◦▪■□◆◇▶‣]\s*/, ''))), say: markBareMath(markMath(it.say ?? '')) }] : []
   })
+}
+
+/** 意味で読む文を作ってもらうもの。text は、式なら LaTeX（$…$）、コードと、矢印などの入った文（text）ならそのまま */
+export type GistItem = { kind: 'formula' | 'code' | 'text'; text: string } & Box
+
+/** 式や長いコードを、記号の代わりに意味で読むための文。items と同じ並び（作れなかったものは空文字） */
+export async function findGists(image: PageImage, items: GistItem[], pageText: string, signal?: AbortSignal): Promise<string[]> {
+  const res = await apiFetch('/api/gist', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...image, items, pageText }),
+    signal: withTimeout(signal),
+  })
+  const data = (await res.json().catch(() => ({}))) as { says?: string[]; error?: string }
+  if (!res.ok || !Array.isArray(data.says)) throw new Error(data.error ?? '式の説明を作れませんでした。')
+  return items.map((_, i) => markMath(data.says![i] ?? ''))
 }
 
 /** 声での質問のやり取り（同じページで続けて聞いたとき、前の質問を踏まえて答えてもらう） */

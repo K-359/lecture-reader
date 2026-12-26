@@ -5,12 +5,23 @@
  * 分数やかっこの範囲も落ちる。AI には式を写すことだけを頼み、読み方はここの決まりで作る。
  * 耳で聞いて式を書き戻せるように、分数・ルート・行列などは、始まりと終わりが分かる言い方にする。
  */
-import { letterName } from './codeSpeech'
+import { letterName, looksLikeCode } from './codeSpeech'
 
 /** 式の始まりと終わりの印（AI の返事の $…$ をこれに置き換える）。PDF の文に出てくる「$」とは区別する */
 const OPEN = '\ue100'
 const CLOSE = '\ue101'
 const MARKED = new RegExp(`${OPEN}([^${OPEN}${CLOSE}]*)${CLOSE}`, 'g')
+
+/** 微分の dy/dz・∂J/∂wᵢ・∂z/∂w_i */
+const DERIVATIVE = /(?<![A-Za-z0-9])([d∂])([A-Za-z](?:_[A-Za-z0-9]|[₀-₉ₐ-ₜᵢᵣᵤᵥⱼ])?)\s?\/\s?\1([A-Za-z](?:_[A-Za-z0-9]|[₀-₉ₐ-ₜᵢᵣᵤᵥⱼ])?)(?![A-Za-z0-9(])/g
+
+/** $ を付け忘れた微分に、分数の形で印を付ける（「dy 割る dz」ではなく「y を z で微分」と読むため） */
+const markDerivatives = (text: string) =>
+  mapMath(
+    text,
+    (latex) => `${OPEN}${latex}${CLOSE}`,
+    (s) => s.replace(DERIVATIVE, (_, d: string, a: string, b: string) => `${OPEN}\\frac{${d}${toScripts(a)}}{${d}${toScripts(b)}}${CLOSE}`),
+  )
 
 /** JSON の中で「\frac」の「\f」などが制御文字に化けたのを戻す */
 const CONTROL: Record<string, string> = { '\f': '\\f', '\t': '\\t', '\b': '\\b', '\r': '\\r', '\v': '\\v' }
@@ -19,7 +30,7 @@ const CONTROL: Record<string, string> = { '\f': '\\f', '\t': '\\t', '\b': '\\b',
 export function markMath(text: string): string {
   const mark = (_: string, body: string) =>
     // oxlint-disable-next-line no-control-regex -- 化けた制御文字をわざと拾う
-    `${OPEN}${body.replace(/[\f\t\b\r\v](?=[a-zA-Z])/g, (c) => CONTROL[c] ?? c).replace(/\n(?=(?:abla|eq?|u|i|otin|mid)\b)/g, '\\n').trim()}${CLOSE}`
+    `${OPEN}${body.replace(/[\f\t\b\r\v](?=[a-zA-Z])/g, (c) => CONTROL[c] ?? c).replace(/\n(?=(?:abla|eq?|u|i|otin|mid)\b)/g, '\\n').replace(/\s*\n\s*/g, ' ').trim()}${CLOSE}`
   const marked = text
     .replace(/\$\$([\s\S]+?)\$\$/g, mark)
     .replace(/\\\[([\s\S]+?)\\\]/g, mark)
@@ -29,27 +40,118 @@ export function markMath(text: string): string {
   const bare = (s: string) => s.replace(/[^\u3005-\u3007\u3040-\u30ff\u3400-\u9fff\uff00-\uffef、。「」\n]*\\[a-zA-Z]{2,}[^\u3005-\u3007\u3040-\u30ff\u3400-\u9fff\uff00-\uffef、。「」\n]*/g, (m) => ` ${OPEN}${m.trim()}${CLOSE} `)
   // $ を付け忘れた添え字・指数（w_i、Σ^{-1}）も式とみなす。並んだ式は、続けて 1 つの式に聞こえないよう行を分ける
   return mapMath(
-    marked,
+    markDerivatives(marked),
     (latex) => `${OPEN}${latex}${CLOSE}`,
     (s) => /\\[a-zA-Z]{2,}/.test(s) ? bare(s) : s.replace(/(?<![A-Za-z0-9_\\])(?:[A-Za-zΑ-Ωα-ω](?:[_^](?:\{[^{}]*\}|[A-Za-z0-9]))+)+(?![A-Za-z0-9_])/g, (m) => `${OPEN}${m}${CLOSE}`),
   ).replace(new RegExp(`${CLOSE}[ \\t]+(?=${OPEN})`, 'g'), `${CLOSE}\n`)
 }
 
-/** 言葉（log など）ではない英字・数字・記号の並びで、演算の記号が入っているもの（「s = 1×0 + 1×0」など） */
-const BARE = /[A-Za-z0-9Α-Ωα-ω(|√−-][A-Za-z0-9Α-Ωα-ω\s=+\-−×÷<>≤≥≦≧≠≈()|/·,.]*[A-Za-z0-9Α-Ωα-ω)|]/g
+/** 下付きの小さい字（ᵣ・₁）と、もとの字 */
+const LOW = new Map([...'₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ'].map((c, i) => [c, '0123456789+-=()aehijklmnoprstuvx'[i]]))
+const HIGH = new Map([...'⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᵀ'].map((c, i) => [c, '0123456789+-()abcdefghijklmnoprstuvwxyzT'[i]]))
+const LOWS = [...LOW.keys()].join('')
+const HIGHS = [...HIGH.keys()].join('')
+/** 小さい字を、LaTeX の添え字・指数に直す（x₁² → x_{1}^{2}） */
+const toScripts = (s: string) =>
+  s
+    .replace(new RegExp(`[${LOWS}]+`, 'g'), (m) => `_{${[...m].map((c) => LOW.get(c)).join('')}}`)
+    .replace(new RegExp(`[${HIGHS}]+`, 'g'), (m) => `^{${[...m].map((c) => HIGH.get(c)).join('')}}`)
 
-/** AI が $ を付け忘れた短い式に、印を付ける（式の書き起こしの返事だけに使う。ふつうの文やコードには使わない） */
-export const markBareMath = (text: string): string =>
-  mapMath(
-    text,
-    (latex) => `${OPEN}${latex}${CLOSE}`,
-    (s) => s.replace(BARE, (m) => (/[=+×÷<>≤≥≦≧≠≈]/.test(m) && !/[A-Za-z]{3}/.test(m) ? `${OPEN}${m}${CLOSE}` : m)),
-  ).replace(NAMED, (m, inside: string) => (hasMath(m) || inside.trim() === '' ? m : `${OPEN}${m}${CLOSE}`))
+const ATOM = `${OPEN}[^${OPEN}${CLOSE}]*${CLOSE}`
+const EDGE = 'A-Za-z0-9Α-Ωα-ω'
+/** $ を付けずに書かれることの多い、短い記号の決まった形 */
+const SHAPES: [RegExp, (...m: string[]) => string][] = [
+  // 添え字が 2 つの w_(1,r)・w1,r（「x1, x2」のように並べただけのものは、2 つ目にも数が付くか、間が空く）
+  [/(?<![A-Za-z0-9])([A-Za-zα-ω])_\(([A-Za-z0-9]+,\s?[A-Za-z0-9]+)\)/g, (_, a, b) => `${a}_{${b}}`],
+  [/(?<![A-Za-z0-9(,])([wWaθ])([0-9a-z]),([a-z0-9])(?![A-Za-z0-9,=])/g, (_, a, b, c) => `${a}_{${b},${c}}`],
+  // 添え字がふつうの字になった xD[n]・yr[n]
+  [/(?<![A-Za-z0-9])([a-z])([A-Za-z])(?=\[[A-Za-z0-9 +−-]{1,6}\])/g, (_, a, b) => `${a}_{${b}}`],
+  // 上付きの T が、ただの字として取り出されたもの（wTx・XtX）
+  [/(?<![A-Za-z0-9])([a-z])T([a-z])(?![A-Za-z0-9])/g, (_, a, b) => `${a}^{\\top}${b}`],
+  [/(?<![A-Za-z0-9])([A-Z])[tT]\1(?![A-Za-z0-9])/g, (_, a) => `${a}^{\\top}${a}`],
+  // x₁・y² など（「半径²」のような日本語に付いたものは speechText.ts で読む）
+  [new RegExp(`(?<![A-Za-z])[A-Za-zα-ω](?:[${LOWS}]+[${HIGHS}]*|[${HIGHS}]+[${LOWS}]*)(?![A-Za-z])`, 'g'), (m) => toScripts(m)],
+  [/(?<![A-Za-z0-9])(\d+|[A-Za-z])\^(\d+|[a-z])(?![A-Za-z0-9])/g, (_, a, b) => `${a}^{${b}}`],
+]
+/** 演算の記号でつないだ、英字・数字・記号・印の付いた式の並び（「s = 1×0 + 1×0」など）。行をまたがない */
+const RUN = new RegExp(`(?:${ATOM}|[${EDGE}(|√−-])(?:(?:${ATOM}|:=|[${EDGE}${LOWS}${HIGHS} \\t=+\\-−×÷<>≤≥≦≧≠≈()|/·,.…_^[\\]])*(?:${ATOM}|[${EDGE}${LOWS}${HIGHS})|\\]]))?`, 'g')
+/** 式の中に出てもよい言葉。ほかの 3 字以上の英字や、文の言葉があれば、そこで式を切る */
+const WORD = /(?<![A-Za-z0-9_])(?!(?:log|exp|max|min|sin|cos|tan|tanh|arg|ReLU)(?![A-Za-z]))(?:[A-Za-z][A-Za-z0-9_]*[A-Za-z]{2}[A-Za-z0-9_]*|if|is|or|to|in|of|by|as|at|on|an|op|do)(?![A-Za-z0-9_])/
+const SPLIT_WORDS = new RegExp(`(${ATOM})|(${WORD.source})`, 'g')
+
+/** 記号の並び run のうち、式らしい所に印を付ける */
+function markRun(run: string): string {
+  let out = ''
+  let piece = ''
+  const flush = () => {
+    out += markPiece(piece)
+    piece = ''
+  }
+  let at = 0
+  for (const m of run.matchAll(SPLIT_WORDS)) {
+    piece += run.slice(at, m.index)
+    if (m[1]) piece += m[1]
+    else {
+      flush()
+      out += m[2]
+    }
+    at = m.index + m[0].length
+  }
+  piece += run.slice(at)
+  flush()
+  return out
+}
+
+/** かっこの始まりと終わりが合っているか（「w] = [1」のように、数だけ合うものは合っていない） */
+function balanced(s: string): boolean {
+  const open: string[] = []
+  for (const c of s) {
+    if (c === '(' || c === '[') open.push(c)
+    else if ((c === ')' || c === ']') && open.pop() !== (c === ')' ? '(' : '[')) return false
+  }
+  return open.length === 0
+}
+
+function markPiece(piece: string): string {
+  // 端に残った記号（「 = 1」の「=」、「… (」の「(」）は、式に入れない
+  let [, head, body, tail] = /^([ \t=+\-−×÷<>≤≥≦≧≠≈)/·,.…\]:]*(?<![\s(=]-)(?<!−))([\s\S]*?)([ \t=+\-−×÷<>≤≥≦≧≠≈(/·,.…[:]*)$/.exec(piece) ?? ['', '', piece, '']
+  // 項目の番号の「(1) x = 3」
+  const number = /^\(\d{1,2}\)[ \t]+(?=\S)/.exec(body)?.[0] ?? ''
+  if (number) [head, body] = [head + number, body.slice(number.length)]
+  // 外側のかっこが片方だけ入ったもの（「(番号: r = 1)」の「r = 1)」）
+  const more = (s: string, a: string, b: string) => s.split(a).length > s.split(b).length
+  while (body.endsWith(')') && more(body, ')', '(')) [body, tail] = [body.slice(0, -1).trimEnd(), `)${tail}`]
+  while (body.startsWith('(') && more(body, '(', ')')) [head, body] = [`${head}(`, body.slice(1).trimStart()]
+  const outside = body.replace(new RegExp(ATOM, 'g'), ' x ')
+  // 演算の記号のないもの、「−1」だけのもの、かっこの片方だけのものは、式にまとめない
+  if (!/[=+×÷<>≤≥≦≧≠≈]|\S\s*−/.test(outside) || /\+\+|--|->|<-/.test(outside) || !balanced(outside)) return piece
+  return `${head}${OPEN}${toScripts(body.replaceAll(OPEN, ' ').replaceAll(CLOSE, ' ')).trim()}${CLOSE}${tail}`
+}
+
+/**
+ * $ を付け忘れた短い式に、印を付ける。AI の返事のほか、PDF の文を読むときにも使う（コードの行には使わない）。
+ * 式の一部にだけ印が付いているもの（「(1 + $e^{-z}$)^2」）は、全体を 1 つの式にまとめる。ばらばらに読むと、かっこや指数が合わなくなる
+ */
+export function markBareMath(text: string): string {
+  if (text.includes('\n')) return text.split('\n').map(markBareMath).join('\n')
+  if (!hasMath(text) && looksLikeCode(text)) return text
+  const inProse = (s: string, change: (p: string) => string) => mapMath(s, (latex) => `${OPEN}${latex}${CLOSE}`, change)
+  let out = markDerivatives(text)
+  for (const [shape, latex] of SHAPES) out = inProse(out, (s) => s.replace(shape, (...m) => `${OPEN}${latex(...(m as string[]))}${CLOSE}`))
+  out = out.replace(RUN, markRun)
+  // 中に印の付いた字のある O(n²)
+  out = out.replace(new RegExp(`(?<![A-Za-z0-9${CLOSE}])((?:Pr|[A-Za-z])\\()([A-Za-z0-9 ,|+−-]*${ATOM}(?:${ATOM}|[A-Za-z0-9 ,|+−-])*)\\)`, 'g'), (_, f: string, inside: string) => `${OPEN}${f}${inside.replaceAll(OPEN, ' ').replaceAll(CLOSE, ' ')})${CLOSE}`)
+  // 印の付いた字のあとの [n]
+  out = out.replace(new RegExp(`${CLOSE}((?:\\[[A-Za-z0-9 ,+−-]{1,12}\\])+)`, 'g'), `$1${CLOSE}`)
+  return inProse(out, (s) => s.replace(NAMED, (m) => (/[[(]\s*(?:\d{2,}\s*)?[\])]$/.test(m) ? m : `${OPEN}${m}${CLOSE}`)))
+}
 
 /** 「x[t]」「g(i, j)」「P(a|b)」のような、文の中の短い記号（大文字と小文字の区別を声にするため、式とみなす） */
-const NAMED = /(?<![A-Za-z0-9\ue100])(?:Pr|[A-Za-z])[[(]([A-Za-z0-9\s,|−+-]{1,12})[\])](?![^\ue100\ue101]*\ue101)/g
+const NAMED = /(?<![A-Za-z0-9])(?:Pr|[A-Za-z]\d?)(?:\[[A-Za-z0-9\s,+−-]{1,12}\](?:\[[A-Za-z0-9\s,+−-]{1,12}\])*|\([A-Za-z0-9\s,|−+-]{1,12}\))(?![A-Za-z0-9])/g
 
 export const hasMath = (text: string) => text.includes(OPEN)
+/** 式の印を $ に戻す（AI に渡すとき） */
+export const toDollars = (text: string) => text.replaceAll(OPEN, '$').replaceAll(CLOSE, '$')
 
 /** 式の部分は math で、それ以外の部分は prose で置き換える */
 export function mapMath(text: string, math: (latex: string) => string, prose: (s: string) => string): string {
@@ -93,6 +195,8 @@ const tidy = (src: string) =>
     // 「\geq」の「\」が落ちたもの
     .replace(/(?<!\\[a-zA-Z]*)(?:geq|leq|neq|times|approx)(?![a-zA-Z])/g, (m) => ` \\${m} `)
     .replace(/\.{3,}|…/g, '\\ldots ')
+    // 数だけの分数
+    .replace(/(?<![\w)}\]./]\s*)(\d{1,3})\s*\/\s*(\d{1,3})(?!\s*[./]|\w)/g, '\\frac{$1}{$2}')
     // 範囲の「1〜10」
     .replace(/(\d)\s*(?:\\sim|〜|～|~)\s*(?=\d)/g, '$1\\text{から}')
 
@@ -260,12 +364,12 @@ const WORDS: Record<string, string> = {
   '+': 'プラス', '-': 'マイナス', '−': 'マイナス', '=': 'イコール', '<': '小なり', '>': '大なり', '/': '割る', '*': 'かける', '×': 'かける', '÷': '割る', '·': 'かける', '±': 'プラスマイナス',
   '≤': '小なりイコール', '≦': '小なりイコール', '≥': '大なりイコール', '≧': '大なりイコール', '≠': 'ノットイコール', '≈': 'ほぼイコール', '≒': 'ほぼイコール', '≡': '恒等的にイコール', '∈': '属する', '∞': '無限大', '∂': 'デル', '∇': 'ナブラ',
   '→': '矢印', '←': '左矢印', '⇒': 'ならば', '⇔': '同値', '|': '縦棒', '∑': '総和', '∏': '総積', '…': 'てんてんてん', '⋯': 'てんてんてん', '⋮': 'てんてんてん', '~': 'チルダ', '∼': '従う', '%': 'パーセント', '!': 'の階乗', ':': '、',
-  times: 'かける', cdot: 'かける', div: '割る', pm: 'プラスマイナス', mp: 'マイナスプラス', ast: 'アスタリスク', star: 'スター', circ: '丸',
+  times: 'かける', cdot: 'かける', div: '割る', pm: 'プラスマイナス', mp: 'マイナスプラス', ast: 'アスタリスク', star: 'スター', circ: '丸', bigcirc: '丸',
   leq: '小なりイコール', le: '小なりイコール', leqq: '小なりイコール', leqslant: '小なりイコール', geq: '大なりイコール', ge: '大なりイコール', geqq: '大なりイコール', geqslant: '大なりイコール', lt: '小なり', gt: '大なり', ll: '非常に小なり', gg: '非常に大なり',
   neq: 'ノットイコール', ne: 'ノットイコール', approx: 'ほぼイコール', simeq: 'ほぼイコール', fallingdotseq: 'ほぼイコール', equiv: '恒等的にイコール', sim: '従う', propto: '比例', in: '属する', notin: '属さない', subset: '含まれる', subseteq: '含まれる', cup: '和集合', cap: '共通部分', emptyset: '空集合', forall: 'すべての', exists: '存在する',
   infty: '無限大', partial: 'デル', nabla: 'ナブラ', to: '矢印', rightarrow: '矢印', longrightarrow: '矢印', mapsto: '矢印', leftarrow: '左矢印', gets: '左矢印', Rightarrow: 'ならば', Longrightarrow: 'ならば', implies: 'ならば', Leftrightarrow: '同値', Longleftrightarrow: '同値', iff: '同値', leftrightarrow: '両向き矢印', uparrow: '上矢印', downarrow: '下矢印',
   mid: '縦棒', vert: '縦棒', lvert: '縦棒', rvert: '縦棒', ldots: 'てんてんてん', dots: 'てんてんてん', cdots: 'てんてんてん', vdots: 'てんてんてん', ddots: 'てんてんてん', dotsc: 'てんてんてん', dotsb: 'てんてんてん',
-  log: 'ログ', ln: 'エルエヌ', exp: 'エクスポネンシャル', sin: 'サイン', cos: 'コサイン', tan: 'タンジェント', tanh: 'ハイパボリックタンジェント', max: 'マックス', min: 'ミニマム', arg: 'アーグ', argmax: 'アーグマックス', argmin: 'アーグミニマム', lim: 'リミット', det: 'ディターミナント', Pr: 'ピーアール',
+  ReLU: 'レルー', log: 'ログ', ln: 'エルエヌ', exp: 'エクスポネンシャル', sin: 'サイン', cos: 'コサイン', tan: 'タンジェント', tanh: 'ハイパボリックタンジェント', max: 'マックス', min: 'ミニマム', arg: 'アーグ', argmax: 'アーグマックス', argmin: 'アーグミニマム', lim: 'リミット', det: 'ディターミナント', Pr: 'ピーアール',
   int: '積分', sum: '総和', prod: '総積', prime: 'ダッシュ', top: '転置', intercal: '転置', ell: 'エル', hbar: 'エイチバー', angle: '角', degree: '度', therefore: 'ゆえに', because: 'なぜなら', '#': 'シャープ', '&': 'アンド', _: 'アンダーバー', $: 'ドル',
 }
 const OPEN_BRACKETS: Record<string, string> = { '(': 'かっこ', '[': '角かっこ', '{': '中かっこ', '⟨': '山かっこ', langle: '山かっこ' }
@@ -274,7 +378,7 @@ const NORM = new Set(['|', '‖', 'Vert', 'lVert', 'rVert', 'parallel'])
 const BIG_OPERATORS = new Set(['sum', 'prod', '∑', '∏', 'int', 'bigcup', 'bigcap'])
 const LIMIT_WORDS = new Set(['max', 'min', 'arg', 'argmax', 'argmin', 'lim'])
 /** \mathrm{…} などで書かれた、読み方の決まった言葉 */
-const NAMES: Record<string, string> = { log: 'ログ', ln: 'エルエヌ', exp: 'エクスポネンシャル', max: 'マックス', min: 'ミニマム', argmax: 'アーグマックス', argmin: 'アーグミニマム', 'arg max': 'アーグマックス', 'arg min': 'アーグミニマム', Pr: 'ピーアール', sin: 'サイン', cos: 'コサイン', tan: 'タンジェント', tanh: 'ハイパボリックタンジェント' }
+const NAMES: Record<string, string> = { ReLU: 'レルー', log: 'ログ', ln: 'エルエヌ', exp: 'エクスポネンシャル', max: 'マックス', min: 'ミニマム', argmax: 'アーグマックス', argmin: 'アーグミニマム', 'arg max': 'アーグマックス', 'arg min': 'アーグミニマム', Pr: 'ピーアール', sin: 'サイン', cos: 'コサイン', tan: 'タンジェント', tanh: 'ハイパボリックタンジェント' }
 
 type Context = {
   bothCases: Set<string>
@@ -294,7 +398,7 @@ const isLetter = (s: string) => /^[A-Za-z]$/.test(s)
 function joinWords(ns: Node[]): Node[] {
   const out: Node[] = []
   for (let i = 0; i < ns.length; i++) {
-    const word = ['argmax', 'argmin', 'log', 'exp', 'max', 'min', 'tanh', 'sin', 'cos', 'tan', 'arg', 'all', 'and', 'otherwise', 'where', 'with'].find((w) => [...w].every((c, k) => valueOf(ns[i + k]) === c && ns[i + k].t === 'sym'))
+    const word = ['argmax', 'argmin', 'log', 'exp', 'max', 'min', 'tanh', 'sin', 'cos', 'tan', 'arg', 'ReLU', 'Pr', 'all', 'and', 'otherwise', 'where', 'with'].find((w) => [...w].every((c, k) => valueOf(ns[i + k]) === c && ns[i + k].t === 'sym'))
     // 最後の字に添え字が付いている（max_i）
     const scripted = word
       ? undefined
@@ -326,6 +430,10 @@ const isTranspose = (ns: Node[]) => {
   const c = unwrap(ns)
   return c.length === 1 && ['top', 'intercal', 'T', '⊤'].includes(valueOf(c[0]))
 }
+
+/** 前のものと掛け算になる、文字や行列か */
+const multiplies = (n: Node | undefined): boolean =>
+  n !== undefined && (n.t === 'group' ? multiplies(n.c[0]) : n.t === 'env' || n.t === 'accent' || (n.t === 'script' ? isLetter(valueOf(n.base ?? undefined)) : n.t === 'sym' && isLetter(n.v)))
 
 /** 微分の分子・分母（∂J、dy、∂）。微分でなければ null */
 function differential(ns: Node[]): { sign: '∂' | 'd'; rest: Node[] } | null {
@@ -364,9 +472,31 @@ function sayAll(nodes: Node[], ctx: Context): string {
       continue
     }
     // a ← b は「a に、b を代入」のほうが分かりやすいが、式の形を保つため矢印で読む
+    // 「w^t x」のように、すぐ後に文字や行列を掛けている t は転置（「ティー乗」ではない）
+    if (n.t === 'script' && n.base && n.sup && valueOf(unwrap(n.sup)[0]) === 't' && unwrap(n.sup).length === 1 && multiplies(ns[i + 1])) {
+      out.push(say({ ...n, sup: [{ t: 'cmd', v: 'top' }] }, ctx))
+      continue
+    }
+    // (XᵀX)⁻¹・A⁻¹ のような、行列の −1 乗は逆行列
+    if (n.t === 'script' && !n.sub && n.sup && unwrap(n.sup).map(valueOf).join('') === '-1' && isMatrixBefore(ns, i)) {
+      out.push(`${say(n.base!, ctx)}の逆行列`)
+      continue
+    }
     out.push(say(n, ctx))
   }
   return out.join(' ')
+}
+
+/** ns[i] の −1 乗の下が行列か。大文字 1 字か、転置や大文字だけのかっこ */
+function isMatrixBefore(ns: Node[], i: number): boolean {
+  const base = valueOf((ns[i] as Extract<Node, { t: 'script' }>).base ?? undefined)
+  if (/^[A-Z]$/.test(base) || base === 'Sigma') return true
+  if (base !== ')') return false
+  let depth = 1
+  let from = i
+  while (depth > 0 && --from >= 0) depth += valueOf(ns[from]) === ')' ? 1 : valueOf(ns[from]) === '(' ? -1 : 0
+  const inside = ns.slice(from + 1, i)
+  return inside.length > 0 && inside.every((n) => /^[A-Z]$/.test(valueOf(n.t === 'script' ? (n.base ?? undefined) : n))) && inside.some((n) => n.t !== 'script' || isTranspose(n.sup ?? []))
 }
 
 /** 添え字と指数 */
@@ -392,11 +522,12 @@ function scripts(n: Extract<Node, { t: 'script' }>, ctx: Context): string {
     }
     // X^t・(…)^t の t も転置
     const matrixBase = /^[A-Z)\]]$/.test(valueOf(n.base ?? undefined))
-    if (isTranspose(sup) || (matrixBase && sup.length === 1 && valueOf(sup[0]) === 't')) out += 'の転置'
+    if (isTranspose(sup) && !n.base) out += '右上のティー'
+    else if (isTranspose(sup) || (matrixBase && sup.length === 1 && valueOf(sup[0]) === 't')) out += 'の転置'
     else if (sup.every((c) => valueOf(c) === 'prime')) out += 'ダッシュ'.repeat(sup.length)
     else if (sup.length === 1 && ['*', 'ast', 'star'].includes(valueOf(sup[0]))) out += 'スター'
     else if (sup.length === 1 && valueOf(sup[0]) === 'circ') out += '度'
-    else if (valueOf(sup[0]) === '(' && valueOf(sup.at(-1)) === ')') out += ` 上付き かっこ ${sayAll(sup.slice(1, -1), ctx).trim()} とじ`
+    else if (valueOf(sup[0]) === '(' && valueOf(sup.at(-1)) === ')') out += ` 上付き ${sayAll(sup.slice(1, -1), ctx).trim()}`
     // 転置のあとに指数やほかの字が続くとき（X^{T}X をまとめて書いたなど）
     else {
       const said = sayAll(sup, ctx).trim()
@@ -425,7 +556,7 @@ function cases(rows: Node[][][], ctx: Context): string {
     if (valueOf(cond[0]) === '(' && valueOf(cond.at(-1)) === ')') cond = cond.slice(1, -1)
     const condition = sayAll(cond, ctx).replace(/^[\s、]+|[\s、]+$/g, '')
     if (!condition) return value
-    return /(とき|場合|なら|ならば|その他|それ以外|otherwise)[)）]?$/.test(condition) ? `${condition}、${value}` : `${condition} のとき、${value}`
+    return /(とき|場合|なら|ならば|に対して|について|その他|それ以外|otherwise)[)）]?$/.test(condition) ? `${condition}、${value}` : `${condition} のとき、${value}`
   })
   return `、${rows.length}つの場合分け、${said.map((s, i) => `${i + 1}つめ、${s}`).join('、')}、場合分けおわり、`
 }
@@ -531,23 +662,59 @@ export function casesIn(latex: string): Set<string> {
   return new Set([...seen].filter((c) => c === c.toLowerCase() && seen.has(c.toUpperCase())))
 }
 
-/** 印の付いた式を含む文を、声に出す文にする */
+/** 転置の印だけを指しているもの（「$\top$ は転置を表す」）。「転置 は転置を表す」と聞こえないようにする */
+const ONLY_TRANSPOSE = /^\{?\}?\^?\s*\{?\s*\\(?:top|intercal)\s*\}?$/
+/** 1 つの微分だけの式 */
+const ONLY_DERIVATIVE = /^\\[dt]?frac\s*\{\s*(?:\\partial|∂|d)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}\s*\{\s*(?:\\partial|∂|d)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}$/
+
+/** 式の代わりに文の中に置いておく字（1 つの式に 1 字）。前後の読点や記号を、文全体を見て直せるようにするため */
+const HOLD = 0xe200
+
+/** 印の付いた式を含む文を、声に出す文にする。prose には、式を 1 字に置き換えた文全体を渡す */
 export function speakMarked(text: string, prose: (s: string) => string): string {
-  const both = casesIn([...text.matchAll(MARKED)].map((m) => m[1]).join(' '))
-  return mapMath(text, (latex) => sayMath(latex, prose, both), prose)
+  const plain = mapMath(text, () => ' ', (s) => s)
+  // 文の中に 1 字だけで出てくる英字も合わせて、大文字と小文字の両方があるかを見る（「nは番号、Nは個数」）
+  const single = (plain.match(/(?<![A-Za-z0-9_.\-/])[A-Za-z](?![A-Za-z0-9_.\-/])/g) ?? []).join(' ')
+  const both = casesIn([...text.matchAll(MARKED)].map((m) => m[1]).join(' ') + ` ${single}`)
+  const said: string[] = []
+  let before = ''
+  const held = mapMath(
+    text,
+    (latex) => {
+      let s = ONLY_TRANSPOSE.test(latex) ? ' 右上のティー ' : sayMath(latex, prose, both)
+      // 「J を w で微分した傾き ∂J/∂w」は、同じことを 2 回言わない
+      if (ONLY_DERIVATIVE.test(latex) && /で(?:偏)?微分した[^、。]{0,6}$/.test(before)) s = ' '
+      before += s
+      said.push(s)
+      return String.fromCharCode(HOLD + said.length - 1)
+    },
+    (s) => {
+      before += s
+      // 「モデルA」「クラスB」のような名前は、文字の大小で呼び分けるものではない
+      return s.replace(/(?<![A-Za-z0-9_.\-/]|モデル|クラス|プロセス|タイプ|グループ|ケース|パターン|図|表)[A-Z](?![A-Za-z0-9_.\-/])/g, (c) => (both.has(c.toLowerCase()) ? ` 大文字の${letterName(c)} ` : c))
+    },
+  )
+  // 「n+1番目」の「1 番目」や「エヌ 個」のように、数と数え方の間は空けない
+  // 「…で微分、は」のように、助詞の前で間があかないよう、式の終わりの読点は落とす
+  const spoken = (c: string, at: number, all: string) => {
+    const s = said[c.charCodeAt(0) - HOLD]
+    return s === undefined ? c : /^\s*[をがはにへのとでも]/.test(all.slice(at + 1)) ? s.replace(/、\s*$/, ' ') : s
+  }
+  return prose(held).replace(/[\ue200-\ue5ff]/g, spoken).replace(/(?<=[\d\u30a0-\u30ff]) (?=番|個|行|列|回|次|人|件|年|月|日|時|秒|倍|桁|文字|種類|本|度|段|層|枚|点|通り|以上|以下|未満)/g, '')
 }
 
 // ---------- 画面 ----------
 
-const SUBS: Record<string, string> = Object.fromEntries([...'0123456789+-=()aehijklmnoprstuvx'].map((c, i) => [c, [...'₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ'][i]]))
+// 添え字が 2 つのとき（w₁,ᵣ）のカンマには、下付きの字がないので、そのまま置く
+const SUBS: Record<string, string> = Object.fromEntries([...'0123456789+-=()aehijklmnoprstuvx,'].map((c, i) => [c, [...'₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ,'][i]]))
 const SUPS: Record<string, string> = Object.fromEntries([...'0123456789+-=()abcdefghijklmnoprstuvwxyzTNRDM′'].map((c, i) => [c, [...'⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᵀᴺᴿᴰᴹ′'][i]]))
 const SHOWN: Record<string, string> = {
   times: '×', cdot: '·', div: '÷', pm: '±', leq: '≤', le: '≤', leqq: '≤', leqslant: '≤', geq: '≥', ge: '≥', geqq: '≥', geqslant: '≥', lt: '<', gt: '>', neq: '≠', ne: '≠', approx: '≈', simeq: '≃', equiv: '≡', sim: '∼', propto: '∝', in: '∈', notin: '∉', infty: '∞', partial: '∂', nabla: '∇', to: '→', rightarrow: '→', longrightarrow: '→', mapsto: '↦', leftarrow: '←', gets: '←', Rightarrow: '⇒', Longrightarrow: '⇒', implies: '⇒', Leftrightarrow: '⇔', Longleftrightarrow: '⇔', iff: '⇔', leftrightarrow: '↔', uparrow: '↑', downarrow: '↓',
-  mid: '|', vert: '|', lvert: '|', rvert: '|', '|': '‖', Vert: '‖', lVert: '‖', rVert: '‖', parallel: '‖', ldots: '…', dots: '…', cdots: '…', vdots: '⋮', ddots: '⋱', dotsc: '…', dotsb: '…', sum: 'Σ', prod: 'Π', int: '∫', prime: '′', top: 'T', intercal: 'T', langle: '⟨', rangle: '⟩', star: '⋆', ast: '*', circ: '°', therefore: '∴', forall: '∀', exists: '∃', cup: '∪', cap: '∩', subset: '⊂', subseteq: '⊆', emptyset: '∅', ell: 'ℓ',
+  mid: '|', vert: '|', lvert: '|', rvert: '|', '|': '‖', Vert: '‖', lVert: '‖', rVert: '‖', parallel: '‖', ldots: '…', dots: '…', cdots: '…', vdots: '⋮', ddots: '⋱', dotsc: '…', dotsb: '…', sum: 'Σ', prod: 'Π', int: '∫', prime: '′', top: 'T', intercal: 'T', langle: '⟨', rangle: '⟩', star: '⋆', bigcirc: '○', ast: '*', circ: '°', therefore: '∴', forall: '∀', exists: '∃', cup: '∪', cap: '∩', subset: '⊂', subseteq: '⊆', emptyset: '∅', ell: 'ℓ',
 }
 const HATS: Record<string, string> = { hat: '\u0302', widehat: '\u0302', bar: '\u0304', overline: '\u0304', tilde: '\u0303', widetilde: '\u0303', dot: '\u0307', ddot: '\u0308', vec: '\u20d7' }
 
-const SPACED = /^(?:[=<>≤≥≠≈≃≡∼∈∉→←⇒⇔+×÷]|:=|==)$/
+const SPACED = /^(?:[=<>≤≥≦≧≠≈≃≡∼∈∉→←⇒⇔+×÷]|:=|==)$/
 
 function showAll(nodes: Node[]): string {
   const ns = joinWords(nodes)
@@ -615,7 +782,7 @@ function show(n: Node): string {
 }
 
 /** 式（LaTeX）を、画面に出す 1 行の文字にする（x₁、1/2、[1 0 ； 0 1] など） */
-export const showMath = (latex: string): string => showAll(parse(latex)).replace(/ +/g, ' ').trim()
+export const showMath = (latex: string): string => showAll(parse(latex)).replace(/ +/g, ' ').replace(/(^|[(=<>,] ?)− (?=\d+\/)/g, '$1−').trim()
 
 /** 印の付いた式を含む文を、画面に出す文字にする */
 export const showMarked = (text: string): string => mapMath(text, showMath, (s) => s)

@@ -21,6 +21,8 @@ type Run = {
   box: Box
   size: number
   baseline: number
+  /** PDF の中で何番目に書かれた字か */
+  order: number
   /** 右上に小さく置かれた字（指数など） */
   raised?: boolean
   /** 数式用の文字（𝑤 など） */
@@ -95,6 +97,13 @@ function needsSpace(prev: string, next: string): boolean {
   return !CJK.test(a) && !CJK.test(b)
 }
 
+/**
+ * 日本語どうしの間の空きが、別の言葉を並べたものか（「型名 変数名」「open命令 ファイルを開く」）。空白を落とすと 1 つの長い語に聞こえる。
+ * ふつうの文の途中には空きはないので、少しでも空いていれば区切りとみなす。助詞の前の空きは、間を取り直しただけのもの
+ */
+const separateWords = (prev: string, next: string) =>
+  /[\u3005-\u3007\u3041-\u30fa\u30fc-\u30ff\u3400-\u9fff]$/.test(prev) && /^[\u3005-\u3007\u3041-\u30fa\u30fc-\u30ff\u3400-\u9fff]/.test(next) && !/^[をのにはがとでもへや]/.test(next)
+
 function union(a: Box, b: Box): Box {
   return {
     left: Math.min(a.left, b.left),
@@ -111,7 +120,7 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
   const [content, drawn] = await Promise.all([page.getTextContent(), drawnTextRuns(page)])
 
   const runs: Run[] = []
-  for (const item of content.items) {
+  for (const [order, item] of content.items.entries()) {
     if (!('str' in item)) continue
     // 康熙部首（⼊⾨ など、見た目は同じでも別の文字）や全角英数を普通の文字にそろえ、
     // 空白の代わりに入っていることがある制御文字を空白にする。指数（²）はふつうの数字にしない（superscript.ts）
@@ -129,6 +138,7 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
       str: mark ? '•' : str,
       size,
       baseline,
+      order,
       math: MATH_LETTER.test(item.str),
       box: { left, right: left + item.width, top: baseline - size * 0.9, bottom: baseline + size * 0.2 },
     })
@@ -141,33 +151,40 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
   runs.sort((a, b) => a.baseline - b.baseline || a.box.left - b.box.left)
   const groups: Run[][] = []
   for (const run of runs) {
-    const group = groups.find((g) => {
-      const last = g[g.length - 1]
-      const size = Math.min(last.size, run.size)
-      const sameRow = Math.abs(last.baseline - run.baseline) < size * 0.5
-      // 行の左右どちら側でも、大きく離れているものは別の段（2段組み・表の隣など）とみなす
-      const left = Math.min(...g.map((r) => r.box.left))
-      const right = Math.max(...g.map((r) => r.box.right))
-      const gap = Math.max(run.box.left - right, left - run.box.right, 0)
-      return sameRow && gap < size * 1.5
-    })
-    if (group) group.push(run)
-    else groups.push([run])
+    // 和文と欧文のフォントで下端が少し違うと、行の後ろのほうの字が先に来る。1 つの組にだけ入れると、間の字が別の組に
+    // 取られて語の順が入れ替わるので、横に続いている組が 2 つ以上あれば、まとめて 1 つにする
+    const beside = groups.filter((g) =>
+      g.some((r) => {
+        const size = Math.min(r.size, run.size)
+        // 行の左右どちら側でも、大きく離れているものは別の段（2段組み・表の隣など）とみなす
+        const gap = Math.max(run.box.left - r.box.right, r.box.left - run.box.right, 0)
+        return Math.abs(r.baseline - run.baseline) < size * 0.5 && gap < size * 1.5
+      }),
+    )
+    if (beside.length === 0) groups.push([run])
+    else {
+      beside[0].push(run, ...beside.slice(1).flat())
+      for (const g of beside.slice(1)) groups.splice(groups.indexOf(g), 1)
+    }
   }
   joinRows(groups)
 
-  const lines: Line[] = splitColumns(groups, runs).map((g) => {
+  const lines: Line[] = splitColumns(groups, runs).flatMap(splitBoxes).map((g) => {
     let text = ''
     let prevRight = -Infinity
     for (const r of g) {
-      // 離れて置かれた英数字どうしの間にだけ空白を入れる（日本語の間には入れない）
-      if (text && !r.raised && r.box.left - prevRight > r.size * 0.2 && needsSpace(text, r.str)) text += ' '
+      // 離れて置かれた英数字どうしの間に空白を入れる。日本語の間は、別の言葉を並べた所だけ
+      const gap = r.box.left - prevRight
+      if (text && !r.raised && ((gap > r.size * 0.2 && (needsSpace(text, r.str) || separateWords(text, r.str))) || gap > r.size * WIDE_GAP)) text += ' '
       text += r.str
       prevRight = r.box.right
     }
     // 行の文字の大きさは、指数を除いて決める
     const sizes = (g.some((r) => !r.raised) ? g.filter((r) => !r.raised) : g).map((r) => r.size).sort((a, b) => a - b)
-    const line = closeUp(text.replace(/\s+/g, ' ').trim()).replace(/^ü\s*(?=[\u3040-\u30ff\u3400-\u9fff])/, '•')
+    // チェック印（ü）と、白丸の代わりに「o」の字で描いた箇条書きの印
+    const line = closeUp(text.replace(/\s+/g, ' ').trim())
+      .replace(/^ü\s*(?=[\u3040-\u30ff\u3400-\u9fff])/, '•')
+      .replace(/^o\s*(?=[\u3040-\u30ff\u3400-\u9fff])|^o\s*(?=[A-Z](?![a-z]))|^o\s+(?=[A-Z]|https?:)/, '•')
     return {
       text: line,
       math: g.some((r) => r.math) || SYMBOL_JUNK.test(line),
@@ -179,6 +196,7 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
   // シェルの「$」だけの行などを式とみなさないよう、記号だけの切れはしは、ほかにも式らしい行があるページでだけ式とみなす
   const formulas = groups.some((g) => g.some((r) => r.math)) || lines.some((l) => l.math && l.text.length > 1)
   if (!formulas) for (const l of lines) l.math = false
+  joinComments(lines)
   widenToDrawn(lines, drawn)
   lines.sort((a, b) => a.box.top - b.box.top)
   const result: PageLines = { lines, width: viewport.width, height: viewport.height }
@@ -200,6 +218,22 @@ async function buildLines(page: PDFPageProxy): Promise<PageLines> {
     if (broken) for (const l of lines) l.cut = FRAGMENT.test(l.text)
   }
   return result
+}
+
+/** 日本語の間でも、これより広く空いていれば、別の言葉を並べたものとみなして空白を入れる（文字の大きさに対する割合） */
+const WIDE_GAP = 0.7
+
+/** コードの行の右に離して書いたコメントを、同じ行につなげる（離れたままだと、コードを全部読んだあとにコメントだけを読む） */
+function joinComments(lines: Line[]) {
+  for (const comment of lines.filter((l) => /^(?:\/\/|\/\*)/.test(l.text))) {
+    const row = lines.filter((l) => l !== comment && Math.abs(l.baseline - comment.baseline) < Math.min(l.size, comment.size) * 0.4 && l.box.right <= comment.box.left + 1)
+    const code = row.sort((a, b) => b.box.right - a.box.right)[0]
+    if (!code || comment.box.left - code.box.right > code.size * 25 || !(looksLikeCode(code.text) || /[;{}:]$/.test(code.text))) continue
+    code.text += ` ${comment.text}`
+    code.box = union(code.box, comment.box)
+    code.math ||= comment.math
+    lines.splice(lines.indexOf(comment), 1)
+  }
 }
 
 /** 均等割り付けで「ワ ー ク に 入 力」のように 1 字ずつ離して書いた所を、つなげる（ふつうの「入力 出力」はそのまま） */
@@ -232,7 +266,11 @@ function dropShadows(runs: Run[]) {
  */
 function joinRows(groups: Run[][]) {
   const edges = (g: Run[]) => ({ left: Math.min(...g.map((r) => r.box.left)), right: Math.max(...g.map((r) => r.box.right)) })
-  const main = (g: Run[]) => g.reduce((a, b) => (b.box.right - b.box.left > a.box.right - a.box.left ? b : a))
+  /** 組の代表の字。指数や添え字の小さい字は、幅が広くても選ばない */
+  const main = (g: Run[]) => {
+    const size = Math.max(...g.map((r) => r.size))
+    return g.filter((r) => r.size > size * 0.9).reduce((a, b) => (b.box.right - b.box.left > a.box.right - a.box.left ? b : a))
+  }
   for (let i = 0; i < groups.length; i++) {
     for (let j = i + 1; j < groups.length; j++) {
       const a = main(groups[i])
@@ -298,6 +336,31 @@ function splitColumns(groups: Run[][], runs: Run[]): Run[][] {
     const at = chosen.get(g)
     return at === undefined ? [g] : [g.slice(0, at), g.slice(at)]
   })
+}
+
+/** 隣の箱との間とみなす空白（文字の大きさに対する割合） */
+const BOX_GAP = 0.9
+/** PDF の中でこれより離れて書かれた字は、続けて書いた文ではない */
+const FAR_ORDER = 20
+
+/**
+ * すぐ横に並んだ吹き出しや図の箱の字が、同じ高さの 1 行につながってしまったのを分ける。
+ * 続けて書いた文は PDF の中でも続けて書かれているので、少し空いていて、しかも離れた所で書かれた字は、別の箱とみなす。
+ * 式は、記号を後からまとめて置くことが多く、離れて書かれていても 1 行なので、分けない
+ */
+function splitBoxes(group: Run[]): Run[][] {
+  if (group.some((r) => r.math)) return [group]
+  const out: Run[][] = [[group[0]]]
+  let right = group[0].box.right
+  for (const [i, run] of group.slice(1).entries()) {
+    const jump = run.order - group[i].order
+    // 「Pr(晴) =」のように、続きのある形で終わっていれば分けない
+    const open = /(?:(?<![+-])[+-]|[=−×÷<>≤≥(,、:])\s*$/.test(group[i].str)
+    if (!run.raised && !open && run.box.left - right > run.size * BOX_GAP && (jump < 0 || jump > FAR_ORDER)) out.push([run])
+    else out[out.length - 1].push(run)
+    right = Math.max(right, run.box.right)
+  }
+  return out
 }
 
 /**
@@ -376,13 +439,19 @@ function attachRaised(runs: Run[]) {
  */
 function widenToDrawn(lines: Line[], drawn: DrawnRun[]) {
   const sorted = [...drawn].sort((a, b) => a.left - b.left)
-  for (const line of lines) {
+  const original = lines.map((l) => ({ line: l, left: l.box.left, right: l.box.right }))
+  for (const { line, left, right } of original) {
+    const row = original.filter((o) => o.line !== line && Math.abs(o.line.baseline - line.baseline) < Math.min(o.line.size, line.size) * 0.5)
+    const leftLimit = Math.max(-Infinity, ...row.filter((o) => o.right <= left + 1).map((o) => o.right))
+    const rightLimit = Math.min(Infinity, ...row.filter((o) => o.left >= right - 1).map((o) => o.left))
     for (const d of sorted) {
       const size = Math.min(line.size, d.size)
       if (Math.abs(d.baseline - line.baseline) >= size * 0.5) continue
       if (d.left > line.box.right + size * 0.5 || d.right < line.box.left - size * 0.5) continue
-      line.box.left = Math.min(line.box.left, d.left)
-      line.box.right = Math.max(line.box.right, d.right)
+      // 1 度に描かれた字が、同じ高さの隣の行にもまたがっていることがある。隣の行の所までは広げない
+      // （2 つの行の範囲が同じになると、順に読むときに今の場所を取り違えて、同じ所をくり返す）
+      line.box.left = Math.min(line.box.left, Math.max(d.left, leftLimit))
+      line.box.right = Math.max(line.box.right, Math.min(d.right, rightLimit))
     }
   }
 }
@@ -513,6 +582,34 @@ function formulaGroups(lines: Line[]): Map<Line, Line[]> {
   return groups
 }
 
+/** コードの終わりの「}」だけの行。上の行より左にあって横に重ならないので、そのままでは別のまとまりになり、読まれなくなる */
+const closesCode = (upper: Line, lower: Line) =>
+  /^[{})\];,\s]+$/.test(lower.text) && lower.box.right <= upper.box.left && upper.box.left - lower.box.right < upper.size * 12
+
+/**
+ * 「}」だけの行 brace に対応する「{」で終わる行（左端がそろっていて、すぐ上にあるもの）。なければ undefined。
+ * 囲みが横に並んでいると、隣のコードの「}」をつなげてしまうので、相手の行で見分ける
+ */
+const openerOf = (lines: Line[], brace: Line) =>
+  /^[}\s;]+$/.test(brace.text)
+    ? lines.filter((l) => /\{\s*(?:\/[/*].*)?$/.test(l.text) && l.box.top < brace.box.top && Math.abs(l.box.left - brace.box.left) < brace.size * 0.5).at(-1)
+    : undefined
+
+/**
+ * コードの右のほうで折り返したコメントだけの行なら、そのコメントが付いているコードの行。ほかの行はそのまま。
+ * 次のコードの行とは横に重ならないので、コメントの行で比べると、コードがそこで 2 つに分かれてしまう
+ */
+function commentOwner(lines: Line[], line: Line): Line {
+  let cur = line
+  while (/^(?:\/\/|\/\*)/.test(cur.text)) {
+    const from: Line = cur
+    const above = lines.filter((l) => l.box.top < from.box.top && Math.abs(from.box.top - l.box.bottom) < from.size * 0.8 && l.box.left < from.box.left + 1 && looksLikeCode(l.text)).at(-1)
+    if (!above) break
+    cur = above
+  }
+  return cur
+}
+
 /** 「まとまり」: 行間が詰まっていて、同じくらいの文字の大きさで、次の箇条書きが始まるまでの行 */
 function expandBlock(lines: Line[], start: number): Line[] {
   const formula = formulaGroups(lines)
@@ -521,10 +618,23 @@ function expandBlock(lines: Line[], start: number): Line[] {
   if (own?.every(isFormulaPiece)) return own
   const picked = [lines[start]]
 
+  /** まとまりの中の「{」が、もう全部「}」で閉じているか */
+  const closed = () => {
+    const code = picked.map((l) => l.text).join('')
+    return code.includes('{') && code.split('{').length <= code.split('}').length
+  }
+  /** 「}」だけの行までの間を、どこまで許すか（文字の大きさに対する割合）。隣のコードの「}」なら、つなげない */
+  const reach = (upper: Line, lower: Line) => {
+    const opener = openerOf(lines, lower)
+    if (!opener) return 0.8
+    if (!picked.includes(opener)) return closed() ? -Infinity : 0.8
+    const between = lines.some((l) => l !== upper && l.box.top > upper.box.top && l.box.top < lower.box.top && overlapsHorizontally(l.box, union(opener.box, upper.box)))
+    return between ? 0.8 : 2
+  }
   const isNextLine = (upper: Line, lower: Line) =>
-    lower.box.top - upper.box.bottom < Math.min(upper.size, lower.size) * 0.8 &&
+    lower.box.top - upper.box.bottom < Math.min(upper.size, lower.size) * reach(upper, lower) &&
     lower.box.top > upper.box.top &&
-    overlapsHorizontally(upper.box, lower.box) &&
+    (overlapsHorizontally(upper.box, lower.box) || overlapsHorizontally(commentOwner(lines, upper).box, lower.box) || closesCode(upper, lower)) &&
     similarSize(upper, lower) &&
     // 式だけの行は、文とつなげない
     !formula.get(upper)?.every(isFormulaPiece) &&

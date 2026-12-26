@@ -50,12 +50,54 @@ async function load(page: PDFPageProxy, docId: string | null, pageNumber: number
   const items = await findMath(image, lines)
   // 文の途中に式がある行を、AI が挙げ忘れることがある（そのままでは化けた字が残る）。残った所だけを、画像から書き起こす
   if (items.length) {
-    const [again, left] = await Promise.all([rereadShort(page, lines, items), readLeftovers(page, items)])
+    const skipped = splitSkipped(lines, items)
+    const [again, left] = await Promise.all([rereadShort(page, lines, items), readLeftovers(page, items, skipped)])
     items.splice(0, items.length, ...again, ...left)
   }
   // AI が断ったときの空の答えは覚えない（次に開いたときに聞き直す）
   if (docId && items.length) void rememberMath(docId, pageNumber, items)
   return items
+}
+
+/**
+ * 文の上にある別の式の行まで「書いた」と番号だけ挙げて、中身を書いていないことがある。書き起こしの最初の言葉がある行より、
+ * はっきり上に「=」のある行が残っていれば、まとまりから外して返す（書き忘れた文と同じように、画像から読み直す）
+ */
+function splitSkipped(lines: { text: string; box: Box }[], items: MathItem[]): Box[][] {
+  const japanese = /[\u3040-\u30ff\u3400-\u9fff]/
+  return items.flatMap((it, n) => {
+    const head = /^[\s(（\d.]*([\u3040-\u30ff\u3400-\u9fff]{4})/.exec(it.text)?.[1]
+    const first = head && lines.find((l) => it.lines.includes(l.box) && l.text.replace(/\s/g, '').includes(head))
+    if (!first) return []
+    const height = first.box.bottom - first.box.top
+    const middle = (b: Box) => (b.top + b.bottom) / 2
+    const above = lines.filter((l) => it.lines.includes(l.box) && !japanese.test(l.text) && middle(l.box) < first.box.top - height * 0.3)
+    // 文の行と重なる高さのもの（分数や行列の上の段）は、文の一部。「k = 1」のような添え書きも除く
+    const row = above.find((l) => l.text.includes('=') && l.box.bottom < first.box.top + height * 0.2 && !/^[(（]?[^\s=]{1,3}\s*=\s*\w+[)）]?$/.test(l.text.trim()))
+    if (!row) return []
+    const own = beside(row.box, above.map((l) => l.box).filter((b) => b.top < row.box.bottom + height * 0.5))
+    const rest = it.lines.filter((b) => !own.includes(b))
+    if (rest.length === 0) return []
+    items[n] = { ...it, lines: rest }
+    return [own]
+  })
+}
+
+/** row から横に続いている行（同じ高さにある、離れた図の札は入れない） */
+function beside(row: Box, boxes: Box[]): Box[] {
+  let from = row.left
+  let to = row.right
+  const linked = new Set<Box>([row])
+  for (let size = 0; size !== linked.size; ) {
+    size = linked.size
+    for (const b of boxes) {
+      if (linked.has(b) || b.left > to + ROW_GAP || b.right < from - ROW_GAP) continue
+      linked.add(b)
+      from = Math.min(from, b.left)
+      to = Math.max(to, b.right)
+    }
+  }
+  return [...linked]
 }
 
 /** 1 ページで書き起こし直す所の数の上限 */
@@ -107,19 +149,7 @@ async function rereadShort(page: PDFPageProxy, lines: { text: string; box: Box }
       const parts = await Promise.all(
         rows.map(async (row): Promise<MathItem | null> => {
           // 同じ高さにある、離れた図の札（ネットワークの図の「x₁」など）まで挙げてくることがあるので、「=」から横に続いている所だけにする
-          let from = row.box.left
-          let to = row.box.right
-          const linked = new Set<Box>()
-          for (let size = -1; size !== linked.size; ) {
-            size = linked.size
-            for (const b of row.lines) {
-              if (linked.has(b) || b.left > to + ROW_GAP || b.right < from - ROW_GAP) continue
-              linked.add(b)
-              from = Math.min(from, b.left)
-              to = Math.max(to, b.right)
-            }
-          }
-          row.lines = [...linked]
+          row.lines = beside(row.box, row.lines)
           for (let i = 0; i < 2; i++) {
             const text = await readRegion(page, row.lines, new AbortController().signal).catch(() => '')
             if (text.includes('=') && faithful(text, all)) return { lines: row.lines, text, say: '' }
@@ -138,9 +168,9 @@ async function rereadShort(page: PDFPageProxy, lines: { text: string; box: Box }
 }
 
 /** 式を含む文なのに、どのまとまりにも入っていない所を、1 つずつ書き起こす */
-async function readLeftovers(page: PDFPageProxy, items: MathItem[]): Promise<MathItem[]> {
+async function readLeftovers(page: PDFPageProxy, items: MathItem[], skipped: Box[][]): Promise<MathItem[]> {
   const all = (await pageLines(page).catch(() => [])).map((l) => l.text).join('')
-  const claimed = items.flatMap((it) => it.lines)
+  const claimed = [...items.flatMap((it) => it.lines), ...skipped.flat()]
   const free = (b: Box) => !claimed.some((c) => c.left === b.left && c.top === b.top && c.right === b.right)
   const blocks = (await textBlocks(page).catch(() => [])).flatMap((t) => {
     const at = t.lines.map((_, i) => i).filter((i) => free(t.boxes[i]))
@@ -148,7 +178,7 @@ async function readLeftovers(page: PDFPageProxy, items: MathItem[]): Promise<Mat
     const formula = at.some((i) => t.mathLines?.[i]) && japanese >= 6
     return formula || (t.math && at.some((i) => t.lines[i].includes('='))) ? [at.map((i) => t.boxes[i])] : []
   })
-  const read = blocks.slice(0, MAX_LEFTOVERS).map(async (lines): Promise<MathItem[]> => {
+  const read = [...skipped, ...blocks].slice(0, MAX_LEFTOVERS).map(async (lines): Promise<MathItem[]> => {
     const text = await readRegion(page, lines, new AbortController().signal).catch(() => '')
     return text && faithful(text, all) ? [{ lines, text, say: '' }] : []
   })

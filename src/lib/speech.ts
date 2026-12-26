@@ -71,18 +71,33 @@ if (speechSupported) {
  * 例: 「エントロピーは｜情報量の…」「レポートの｜締め切りは…」
  */
 const SPLIT_PARTICLE = /(?<=[\u4e00-\u9fff\u30a0-\u30ff])[はがをにでもとの](?=[\u4e00-\u9fff\u30a0-\u30ff0-9])/g
-const COMMA = /[、，,]/g
+const COMMA = /、|，|,(?!\d)/g
+/** 読点のすぐ前がこれなら、文の切れ目（「…では、」「…して、」「その後、」）。名詞なら、「A、B、C」のような並びの途中 */
+const CLAUSE_END = /(?:[ぁ-ゖ]|[後時際上中間前]|場合|結果|今回|一方|以降|最近|現在|実際|通常|普段|微分)$/
+/** かなで終わっていても、文の切れ目ではないもの（式の「とじ」「てんてんてん」、「矢印」の前後） */
+const NOT_CLAUSE = /(?:とじ|てんてんてん|かっこ)$/
+/** 式の途中の言葉。このあとで区切ると、式が割れて聞こえる */
+const OPERATOR_END = /(?:イコール|プラス|マイナス|かける|割る)$/
+/** 主題や主語の終わり（「入力層には｜x₀…」）。読点がなくても、間をあけて自然に聞こえる */
+const TOPIC = /(?<=[\u4e00-\u9fff\u30a0-\u30ffA-Za-z0-9)）」])(?:には|では|は|が)(?=[\s\u4e00-\u9fff\u30a0-\u30ffA-Za-z0-9「(（])/g
+/** at の位置の読点が、並びの途中（「A、B、Cの3つ」「座標が 2、4」）か。続きが届く前でも決まるよう、前だけを見る */
+const inList = (s: string, at: number) => {
+  const before = s.slice(0, at).trimEnd()
+  return !CLAUSE_END.test(before) || NOT_CLAUSE.test(before)
+}
 
 /** VOICEVOX で2つ目以降のかたまりの長さの目安。続けてクリックしたとき、作りかけの音声を待つ時間がこれで決まる */
 const MAX_CHUNK = 16
 /** 切った後に残る部分の最小の長さ（「です」だけのような細切れにしない） */
 const MIN_PIECE = 3
 
-/** 切れ目（読点か助詞の直後）の位置を、前から順に返す。読点を先に探す */
-function cutPoints(s: string): { comma: number[]; particle: number[] } {
+/** 切れ目（読点か助詞の直後）の位置を、前から順に返す。文の切れ目の読点、助詞、並びの読点の順に使う */
+function cutPoints(s: string): { comma: number[]; list: number[]; particle: number[] } {
   const ok = (e: number) => e >= MIN_PIECE + 1 && s.length - e >= MIN_PIECE
+  const commas = [...s.matchAll(COMMA)].map((m) => m.index)
   return {
-    comma: [...s.matchAll(COMMA)].map((m) => m.index + 1).filter(ok),
+    comma: commas.filter((i) => !inList(s, i)).map((i) => i + 1).filter(ok),
+    list: commas.filter((i) => inList(s, i)).map((i) => i + 1).filter(ok),
     particle: [...s.matchAll(SPLIT_PARTICLE)].map((m) => m.index + 1).filter(ok),
   }
 }
@@ -90,8 +105,8 @@ function cutPoints(s: string): { comma: number[]; particle: number[] } {
 /** 最初のかたまりはできるだけ早く鳴らしたいので、14文字以内で一番前の切れ目で切る */
 function splitFirstChunk(first: string): string[] {
   if (first.length <= 8) return [first]
-  const { comma, particle } = cutPoints(first)
-  const cut = comma.find((e) => e < 20) ?? particle.find((e) => e <= 14)
+  const { comma, list, particle } = cutPoints(first)
+  const cut = comma.find((e) => e < 20) ?? particle.find((e) => e <= 14) ?? list.find((e) => e < 20)
   return cut ? [first.slice(0, cut), first.slice(cut)] : [first]
 }
 
@@ -100,9 +115,9 @@ function splitShort(s: string): string[] {
   const out: string[] = []
   let rest = s
   while (rest.length > MAX_CHUNK) {
-    const { comma, particle } = cutPoints(rest)
-    const within = (list: number[]) => list.filter((e) => e <= MAX_CHUNK).at(-1)
-    const cut = within(comma) ?? within(particle) ?? [...comma, ...particle].sort((a, b) => a - b)[0]
+    const { comma, list, particle } = cutPoints(rest)
+    const within = (points: number[]) => points.filter((e) => e <= MAX_CHUNK).at(-1)
+    const cut = within(comma) ?? within(particle) ?? within(list) ?? [...comma, ...list, ...particle].sort((a, b) => a - b)[0]
     if (!cut) break
     out.push(rest.slice(0, cut))
     rest = rest.slice(cut)
@@ -110,6 +125,67 @@ function splitShort(s: string): string[] {
   out.push(rest)
   return out
 }
+
+/** 文の終わり。「wake up!で起こす」「何通り?と聞く」のように、文の途中で使った「!」「?」では切らない */
+const SENTENCE_END = /(?<=[。．])(?![」』）)])|(?<=[！？!?])(?![！？!?」』）)、。]|\s*(?:で|と|の|を|に|は|が)[^す])|\n+/
+
+/** 1 度に声にする長さのめやす。これより長い文は、読点などで区切る */
+const LONG = 40
+/** 並びの読点や「イコール」でしか区切れないときは、この長さまでは区切らずに読む */
+const LONGEST = 72
+/** かっこ・行列・分数などの、始まりと終わりの言葉（mathText.ts）。間で区切ると、組が分からなくなる */
+const NESTED = /(かっこ|縦ベクトル|横ベクトル|行列、|分数、|(?<!とじ)ノルム(?!とじ)|つの場合分け|[（(「『｛{［[])|(とじ|かっこ閉じ|ベクトルおわり|行列おわり|分数おわり|場合分けおわり|[）)」』｝}］\]])/g
+
+/** 長い文を、文の切れ目の読点で区切る。なければ、並びの長い項目の間、それもなければ式の「イコール」の前などで区切る */
+function cutLong(s: string): string[] {
+  if (s.length <= LONG) return [s]
+  const depth: number[] = Array.from({ length: s.length }, () => 0)
+  let level = 0
+  let at = 0
+  for (const m of s.matchAll(NESTED)) {
+    depth.fill(level, at, m.index)
+    if (m[2] || m[0] === 'かっこ閉じ') level = Math.max(0, level - 1)
+    else level++
+    at = m.index
+    if (m[2]) depth.fill(level, at)
+  }
+  depth.fill(level, at)
+  const commas = [...s.matchAll(COMMA)].map((m) => m.index).filter((i) => !OPERATOR_END.test(s.slice(0, i)))
+  const outside = (i: number) => depth[Math.max(0, i - 1)] === 0
+  /** 読点の両側の項目の、短いほうの長さ。「A、B、C」より「部品の名前と形、部品の大きさ」のほうが、間があいても並びと分かる */
+  const itemLength = (i: number) => {
+    const k = commas.indexOf(i)
+    return Math.min(i - (commas[k - 1] ?? -1) - 1, (commas[k + 1] ?? s.length) - i - 1)
+  }
+  const after = (list: number[]) => list.map((i) => i + 1).filter((i) => i > 0 && i < s.length)
+  const clauses = after(commas.filter((i) => outside(i) && !inList(s, i)))
+  const items = after(commas.filter((i) => outside(i) && inList(s, i) && itemLength(i) >= 6))
+  const topics = [...s.matchAll(TOPIC)].map((m) => m.index + m[0].length).filter((i) => outside(i) && s.length - i >= MIN_CUT)
+  // 等号の左が長いときだけ、等号の前で区切る（「count ／ イコール 0」のように、短い式を割らない）
+  const equals = [...s.matchAll(/ イコール /g)].map((m) => m.index).filter((i) => i > 0 && outside(i))
+  const rest = after(commas)
+  const out: string[] = []
+  let from = 0
+  while (s.length - from > LONG) {
+    const within = (list: number[], max: number) => list.filter((i) => i - from >= MIN_CUT && i - from <= max).at(-1)
+    // 最初の声を早く出すため、始めのかたまりは、読点がなければ「…は」のあとででも区切る
+    let cut = within(clauses, LONG) ?? within(items, LONG) ?? (from === 0 ? within(topics, LONG) : undefined)
+    if (!cut && s.length - from > LONGEST) {
+      cut =
+        within(clauses, LONGEST) ?? within(items, LONGEST) ??
+        within(equals.filter((i) => i - from >= 16), LONGEST) ?? within(rest.filter(outside), LONGEST) ??
+        // かっこの中でしか切れない
+        within(rest, LONGEST) ?? [...rest, ...equals].filter((i) => i - from >= MIN_CUT).sort((a, b) => a - b)[0]
+    }
+    if (!cut) break
+    out.push(s.slice(from, cut))
+    from = cut
+  }
+  out.push(s.slice(from))
+  return out.filter((p) => /[\p{L}\p{N}]/u.test(p))
+}
+/** これより短い所では区切らない（「この表では、」だけを離さない） */
+const MIN_CUT = 8
 
 /**
  * 長い文を一度に渡すと途中で止まったり、最初の声が出るまで待たされたりするので、短く区切る。
@@ -119,24 +195,12 @@ function splitShort(s: string): string[] {
  */
 function splitText(text: string, voicevox: boolean, shortFirst = false): string[] {
   const sentences = text
-    .split(/(?<=[。．！？!?])|\n+/)
+    .split(SENTENCE_END)
     .map((s) => s.trim())
-    .filter((s) => s.length > 0)
+    // 句点や記号だけのものは、声にならない
+    .filter((s) => /[\p{L}\p{N}]/u.test(s))
   // 長い文は読点で区切る
-  const parts = sentences.flatMap((s) => {
-    if (s.length <= 40) return [s]
-    const out: string[] = []
-    let buf = ''
-    for (const piece of s.split(/(?<=[、，,])/)) {
-      if (buf && buf.length + piece.length > 40) {
-        out.push(buf)
-        buf = ''
-      }
-      buf += piece
-    }
-    if (buf) out.push(buf)
-    return out
-  })
+  const parts = sentences.flatMap(cutLong)
   if (!voicevox) {
     // 少しずつ届く答えでは、最初の読点までを先に声にする（文が書き終わるのを待たずに作り始められる）
     const cut = shortFirst && parts.length > 0 ? firstCommaCut(parts[0]) : 0
@@ -149,19 +213,31 @@ function splitText(text: string, voicevox: boolean, shortFirst = false): string[
 
 /** 文の区切り（splitText と同じ）で、最後の区切りの直後の位置。区切りがなければ 0 */
 function lastSentenceEnd(text: string): number {
-  let end = 0
-  for (const m of text.matchAll(/[。．！？!?]|\n+/g)) end = m.index + m[0].length
-  return end
+  // 「!」のあとに何が続くかで、文の終わりかどうかが変わるので、続きが届くまでは決めない
+  const known = /[！？!?]$/.test(text) ? text.slice(0, -1) : text
+  const parts = known.split(new RegExp(`(${SENTENCE_END.source})`))
+  const last = parts.at(-1) ?? ''
+  return /[。．]$/.test(known) ? known.length : parts.length > 1 ? known.length - last.length : 0
 }
 
 /**
- * 最初のかたまりを切る位置（最初の読点の直後）。6〜25文字目にあるときだけ切る（短すぎ・長すぎは切らない）。
- * 書きかけの文でも、読点まで届いていれば同じ位置になる（あとから文が続いても、切る位置が変わらない）
+ * 最初のかたまりを切る位置（最初の、文の切れ目の読点の直後）。8〜25文字目にあるときだけ切る
+ * （「この図は、」だけで切ると、間があいて、続きとのつながりが分からなくなる。長すぎるものも切らない）。
+ * 「A、B、C」のような並びの途中では切らず、その前の「…は」で切る。書きかけの文でも、読点まで届いていれば同じ位置になる（あとから文が続いても、切る位置が変わらない）
  */
+const FIRST_MIN = 8
 function firstCommaCut(s: string): number {
-  const m = /[、，,]/.exec(s.slice(6))
-  const at = m ? 6 + m.index + 1 : 0
-  return at > 0 && at <= 25 ? at : 0
+  for (const m of s.matchAll(COMMA)) {
+    if (m.index + 1 > 25) return 0
+    if (m.index >= FIRST_MIN - 1 && !inList(s, m.index)) return m.index + 1
+    // 「Aは長さ7、Bは長さ4」のように、1 つずつが「…は…」の形なら、読点のほうで切る（「Bは」のあとで切らない）
+    const item = s.slice(0, m.index).split(/[、，,]/).at(-1) ?? ''
+    if (m.index >= FIRST_MIN - 1 && item.search(TOPIC) >= 0) return m.index + 1
+    // 並びの途中の読点なら、待たせないように、その前の「…は」で切る
+    const topic = [...s.slice(0, m.index).matchAll(TOPIC)].map((t) => t.index + t[0].length).filter((i) => i >= FIRST_MIN).at(-1)
+    if (topic) return topic
+  }
+  return 0
 }
 
 /**
@@ -389,6 +465,9 @@ const PAD_HEAD = 0.05
 const PAD_END = 0.08
 /** 文と文の間に残す間（秒）。削りすぎると文がつながって聞こえる */
 const PAD_BETWEEN = 0.35
+/** 長い文を読点などで区切った所に残す間（秒）。文の終わりより短くして、続いていると分かるようにする */
+const PAD_COMMA = 0.18
+const padAfter = (part: string) => (/[。．！？!?]\s*$/.test(part) ? PAD_BETWEEN : PAD_COMMA)
 
 const voicedCache = new WeakMap<AudioBuffer, { start: number; end: number }>()
 
@@ -518,7 +597,7 @@ async function speakBuffered(feed: PartFeed, opts: SpeakOptions, mySession: numb
     const last = feed.closed && i === feed.parts.length - 1
     const voiced = voicedRange(buffer)
     const from = Math.max(0, voiced.start - PAD_HEAD)
-    const to = Math.min(buffer.duration, voiced.end + (last ? PAD_END : PAD_BETWEEN))
+    const to = Math.min(buffer.duration, voiced.end + (last ? PAD_END : padAfter(feed.parts[i])))
     // この区切りの中にある切れ目は、声の長さを文字数で割って、だいたいの時刻に進める
     const len = feed.parts[i].length
     for (const mark of opts.marks ?? []) {

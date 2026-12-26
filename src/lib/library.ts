@@ -17,8 +17,10 @@ const MAX_EXPLANATIONS_PER_PAGE = 20
 /**
  * AI に聞いて覚えたものの版。聞き方を変えて前の答えが使えなくなったら上げる（前のものは、その PDF を次に開いたときに消す）。
  * 2: 式を LaTeX で書き起こすようにした
+ * 3: 読む順と題を、図の範囲と一緒に答えさせるようにした。図の説明の作り方も変えた
+ * 4: 意味で読む文を、読む順で分けたまとまりごとに作るようにした。行の取り出し方も変わったので、行の範囲で覚えた答えは使えない
  */
-const GENERATION = 'v2'
+const GENERATION = 'v4'
 const pageKey = (id: string, page: number) => `${id}:${GENERATION}:${page}`
 
 export type RecentFile = { id: string; name: string; page: number; openedAt: number }
@@ -210,7 +212,9 @@ type MathRecord = { key: string; items: MathItem[] }
 export async function savedFigures(id: string, page: number): Promise<PageInfo | null> {
   try {
     const rec = (await done((await store('explanations', 'readonly')).get(`${pageKey(id, page)}:figures`))) as FiguresRecord | undefined
-    return rec ? { figures: rec.figures, kinds: rec.kinds, summary: rec.summary, labels: rec.labels } : null
+    if (!rec) return null
+    const { key: _, ...info } = rec
+    return info
   } catch {
     return null
   }
@@ -239,6 +243,26 @@ export async function rememberMath(id: string, page: number, items: MathItem[]):
     await done((await store('explanations', 'readwrite')).put({ key: `${pageKey(id, page)}:math`, items } satisfies MathRecord))
   } catch (e) {
     console.warn('式の書き起こしを端末に覚えられませんでした', e)
+  }
+}
+
+type GistRecord = { key: string; gists: Record<string, string> }
+
+/** 式とコードを意味で読む文（gists.ts）。まだ聞いていなければ null */
+export async function savedGists(id: string, page: number): Promise<Record<string, string> | null> {
+  try {
+    const rec = (await done((await store('explanations', 'readonly')).get(`${pageKey(id, page)}:gist`))) as GistRecord | undefined
+    return rec?.gists ?? null
+  } catch {
+    return null
+  }
+}
+
+export async function rememberGists(id: string, page: number, gists: Record<string, string>): Promise<void> {
+  try {
+    await done((await store('explanations', 'readwrite')).put({ key: `${pageKey(id, page)}:gist`, gists } satisfies GistRecord))
+  } catch (e) {
+    console.warn('式の説明を端末に覚えられませんでした', e)
   }
 }
 

@@ -98,6 +98,12 @@ const OPERATORS: Record<string, string> = {
   _: 'アンダーバー',
 }
 
+/** 記号の並びの読み方（「&&」→「アンドアンド」、「[]」→「角かっこ」）。知らない記号はそのまま */
+export const symbolName = (s: string) => {
+  const sym = s.replace(/\s/g, '')
+  return sym === '[]' ? '角かっこ' : sym === '{}' ? '中かっこ' : (OPERATORS[sym] ?? [...sym].map((c) => OPERATORS[c] ?? c).join(' '))
+}
+
 /** 英字1文字の読み方（%d の d や、変数 a など） */
 const LETTERS: Record<string, string> = {
   a: 'エー', b: 'ビー', c: 'シー', d: 'ディー', e: 'イー', f: 'エフ', g: 'ジー', h: 'エイチ', i: 'アイ', j: 'ジェー',
@@ -111,14 +117,14 @@ export const letterName = (c: string) => LETTERS[c.toLowerCase()] ?? c
 const spell = (s: string) => [...s].map(letterName).join('')
 
 /** 文字列の中身。日本語はそのまま、書式（%d）とエスケープ（\n）は名前で読む */
-function stringBody(s: string): string {
+export function stringBody(s: string): string {
   return s
     .replace(/\\(.)/g, (_, c: string) => ` バックスラッシュ${LETTERS[c.toLowerCase()] ?? c} `)
-    .replace(/%(\d*)(l?[a-z])/gi, (_, width: string, conv: string) => ` パーセント${width}${spell(conv)} `)
+    .replace(/%(\d*(?:\.\d+)?)(l?[a-z])/gi, (_, width: string, conv: string) => ` パーセント${width.replace('.', 'ドット')}${spell(conv)} `)
 }
 
 /** 名前（変数名・関数名）。決まった読み方がなければ、1文字は英字の読み方、それ以外は音声合成に任せる */
-function identifier(name: string): string {
+export function identifier(name: string): string {
   if (WORDS[name]) return WORDS[name]
   if (name.includes('_')) return name.split('_').map((p) => (p ? identifier(p) : '')).join(' アンダーバー ')
   if (name.length === 1) return LETTERS[name.toLowerCase()] ?? name
@@ -132,8 +138,10 @@ const TOKEN = new RegExp(
     String.raw`["“”][^"“”]*["“”]?`, // 文字列（PDF だと “ ” になっていることがある）
     String.raw`['‘’](?:\\[0-7]{1,3}|\\.|[^'‘’])?['‘’]`, // 文字 'A'、'\0'
     String.raw`#\s*include\s*<[^>]*>`, // #include <stdio.h>
+    String.raw`\.{3}|…`, // 省略の点
     String.raw`\+\+|--|==|!=|<=|>=|&&|\|\||[+\-*/%]=|->`,
     String.raw`[A-Za-z_]\w*`,
+    String.raw`0x[0-9A-Fa-f]+`,
     String.raw`\d+(?:\.\d+)?`,
     `[${SUPERSCRIPT_CHARS}]+`, // 指数（「2¹⁰」の ¹⁰）
     String.raw`\s+`,
@@ -146,7 +154,7 @@ const TOKEN = new RegExp(
 /** prose: コメントの中の日本語を読み方に直す関数（speechText.ts から渡す） */
 export function codeLineToSpeech(line: string, prose: (s: string) => string = (s) => s): string {
   const words: string[] = []
-  for (const [tok] of line.matchAll(TOKEN)) {
+  for (const { 0: tok, index } of line.matchAll(TOKEN)) {
     if (/^\s+$/.test(tok)) continue
     if (tok.startsWith('//')) words.push(`、コメント、${prose(tok.slice(2).replace(/`/g, '').trim())}、`)
     else if (tok.startsWith('/*')) words.push(`、コメント、${prose(tok.replace(/^\/\*|\*\/$/g, '').trim())}、`)
@@ -158,9 +166,13 @@ export function codeLineToSpeech(line: string, prose: (s: string) => string = (s
     else if (/^#\s*include/.test(tok)) {
       const header = tok.replace(/^#\s*include\s*<|>$/g, '')
       words.push(`シャープ インクルード ${header.split('.').map(identifier).join(' ドット ')}`)
-    } else if (/^[A-Za-z_]/.test(tok)) words.push(identifier(tok))
+    } else if (/^0x/.test(tok)) words.push(`ゼロエックス ${tok.slice(2)}`)
+    else if (/^[A-Za-z_]/.test(tok)) words.push(identifier(tok))
     else if (/^\d/.test(tok)) words.push(tok)
     else if (SUPERSCRIPT_CHARS.includes(tok[0])) words.push(speakExponent(tok, letterName))
+    // scanf の「&age」は「かつ」ではなく、場所を渡す印
+    else if (tok === '&' && /[(,=]\s*$/.test(line.slice(0, index))) words.push('アンパサンド')
+    else if (/^(?:\.{3}|…)$/.test(tok)) words.push('てんてんてん')
     else words.push(OPERATORS[tok] ?? tok)
   }
   const spoken = words.join(' ').replace(/\s*、\s*/g, '、').replace(/、+/g, '、').replace(/^、|、$/g, '')
@@ -173,17 +185,26 @@ export function codeLineToSpeech(line: string, prose: (s: string) => string = (s
  * 「中括弧{ }を使う」のような日本語の説明文は、コードとして読まない
  */
 export function looksLikeCode(line: string): boolean {
+  // コメントだけの行。「コメント」と言って読み、次の行と分ける
+  if (/^\s*(?:\/\/|\/\*)/.test(line)) return true
   const rest = line
     .replace(/\/\/.*$/, '')
+    .replace(/\/\*.*?(?:\*\/|$)/g, '')
+    .replace(/[‘’]/g, "'")
     .replace(/["“”][^"“”]*["“”]?/g, '""')
     .trim()
   if (!rest) return false
+  // 「----」のような、区切りの飾り
+  if (/^[-=*_~\s]+$/.test(rest)) return false
   // 「while (式)」「for (式1; 式2; 式3)」のような書き方の説明も、コードとして読む
   if (/^\s*(if|for|while|switch)\s*\(/.test(rest)) return true
+  // 「struct 構造体名 {」「型名 変数名;」のような、書き方の説明。日本語の文は「;」や「{」では終わらない
+  if (/[;{]\s*$/.test(rest) && !/[。、]/.test(rest)) return true
   const ascii = rest.replace(/[^\x20-\x7e]/g, '').length / rest.length
   if (ascii < 0.9) return false
   return (
-    /[;{}]\s*$/.test(rest) ||
+    /[;{}]\s*,?\s*$/.test(rest) ||
+    /^(?:0x[0-9a-f]+\s*,?\s*)+$/i.test(rest) ||
     /^\s*(#\s*include|#\s*define|return\b|break;|continue;|case\b|default\s*:|else\b|do\b)/.test(rest) ||
     /\b(if|for|while|switch)\s*\(/.test(rest) ||
     /\b(printf|scanf|puts|main)\s*\(/.test(rest) ||
