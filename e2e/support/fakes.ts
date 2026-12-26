@@ -7,11 +7,18 @@ export function installFakes() {
   const e2e = {
     /** 1 文字を読む時間（ミリ秒） */
     charMs: 40,
-    heard: [] as { by: 'server' | 'browser'; text: string; at: number; end: number | null; cut: boolean }[],
+    heard: [] as { by: 'server' | 'browser'; text: string; at: number; end: number | null; cut: boolean; quiet?: boolean }[],
     /** 偽の AudioContext の状態。'suspended' にすると resume() が効くかどうかは resumable で決まる */
     audio: { state: 'running', resumable: true, contexts: 0 },
     /** ブラウザの声。broken: 頼んでも何も起きない（iPad で押した直後でないときなど） */
     browserVoice: { broken: false },
+    /** 頼まれた無音の声の数。iPad では、無音でもほかの音（サーバーの声）がいったん小さくなる */
+    silentUtterances: 0,
+    /**
+     * iPad の音の出し方。マイクを使うと「通話用」（音が小さい）になり、マイクを離しても、種類を指定し直すまで戻らない。
+     * マイクを使っている間に指定し直しても戻らない
+     */
+    session: { type: 'auto', call: false, live: 0 },
     mic: { delay: 0, deny: false, asked: 0, recording: 0, released: 0 },
   }
   const w = window as any
@@ -28,7 +35,7 @@ export function installFakes() {
     start(_when = 0, offset = 0, duration?: number) {
       const b = this.buffer
       if (!b?.text) return
-      this.log = { by: 'server', text: b.text, at: performance.now(), end: null, cut: false }
+      this.log = { by: 'server', text: b.text, at: performance.now(), end: null, cut: false, quiet: e2e.session.call }
       if (e2e.audio.state !== 'running') return // 止まっている間は鳴らず、終わりも来ない
       e2e.heard.push(this.log)
       this.timer = window.setTimeout(() => this.finish(false), (duration ?? b.duration - offset) * 1000)
@@ -109,6 +116,7 @@ export function installFakes() {
     speaking: false,
     getVoices: () => [{ name: 'Kyoko', lang: 'ja-JP', default: true, localService: true, voiceURI: 'Kyoko' }],
     speak(u: FakeUtterance) {
+      if (!u.text) e2e.silentUtterances++
       if (e2e.browserVoice.broken && u.text) return
       this.queue.push(u)
       this.run()
@@ -145,17 +153,36 @@ export function installFakes() {
   Object.defineProperty(window, 'speechSynthesis', { value: synth, configurable: true })
   w.SpeechSynthesisUtterance = FakeUtterance
 
+  Object.defineProperty(navigator, 'audioSession', {
+    value: {
+      get type() {
+        return e2e.session.type
+      },
+      set type(type: string) {
+        e2e.session.type = type
+        if (type !== 'auto' && type !== 'play-and-record' && !e2e.session.live) e2e.session.call = false
+      },
+    },
+    configurable: true,
+  })
+
   const devices = {
     getUserMedia: async () => {
       e2e.mic.asked++
       if (e2e.mic.delay) await new Promise((r) => setTimeout(r, e2e.mic.delay))
       if (e2e.mic.deny) throw new DOMException('拒否', 'NotAllowedError')
+      if (e2e.session.type !== 'auto' && e2e.session.type !== 'play-and-record') throw new DOMException('録音できない音の種類', 'InvalidStateError')
+      e2e.session.live++
+      e2e.session.call = true
       let stopped = false
       return {
         getTracks: () => [
           {
             stop: () => {
-              if (!stopped) e2e.mic.released++
+              if (!stopped) {
+                e2e.mic.released++
+                e2e.session.live--
+              }
               stopped = true
             },
           },

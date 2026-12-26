@@ -5,7 +5,7 @@ import { MockApi } from './mockApi.ts'
 export { expect }
 export { ndjson, type Reply, type Call } from './mockApi.ts'
 
-export type Heard = { by: 'server' | 'browser'; text: string; at: number; end: number | null; cut: boolean }
+export type Heard = { by: 'server' | 'browser'; text: string; at: number; end: number | null; cut: boolean; quiet?: boolean }
 
 /** 画面を動かす道具。声・マイク・API はすべて偽物（fakes.ts・mockApi.ts） */
 export class AppDriver {
