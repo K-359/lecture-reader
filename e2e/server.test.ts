@@ -83,7 +83,7 @@ test('書き起こしに混ざった、AI の断り書き（赤い四角のこ�
 })
 
 test('図のくわしい説明: 書き終わった文だけを順に取り出し、押した位置の印の話は除く', () => {
-  const whole = '{"steps":[{"check":"根元=A {1}","text":"Aから\\"B\\"へ進みます。","box":[0,0,500,300]},{"check":"","text":"赤い丸の部分は中央です。","box":[]},{"check":"","text":"Bで終わります。","box":[]}]}'
+  const whole = '{"steps":[{"check":"根元=A {1}","text":"Aから\\"B\\"へ進みます。","box":[0,0,500,300]},{"check":"","text":"赤い丸が中央にあります。","box":[]},{"check":"","text":"Bで終わります。","box":[]}]}'
   const size = { width: 1000, height: 600 }
   const at = (end: number) => toSteps(finishedItems(whole.slice(0, end), 'steps'), size).map((s) => s.text)
   assert.deepEqual(at(whole.indexOf('B\\"へ')), [])
@@ -366,4 +366,29 @@ test('講義の文: 長さの「||」と、$ の外に書かれた転置を、�
   assert.equal(sayable('w_r^t と x の内積です。'), '$w_r^\\top$ と x の内積です。')
   // もう $ で囲んである式、累乗、コードの「または」は変えない
   for (const s of ['$w^\\top x$ と $a^t$ です。', '2^t 個です。', 'a || b なら実行します。', 'x^2 です。']) assert.equal(sayable(s), s)
+})
+
+test('図のくわしい説明: 押した位置の印で場所を言った文は、捨てずに「ここは、」に言いかえる', () => {
+  const say = (text: string) => toSteps([{ text }], { width: 100, height: 100 }).map((s) => s.text)
+  assert.deepEqual(say('赤い丸のところは、粉を量る場所です。'), ['ここは、粉を量る場所です。'])
+  assert.deepEqual(say('赤丸のあたりは、水を入れる口です。'), ['ここは、水を入れる口です。'])
+  assert.deepEqual(say('赤い丸で囲んだのは、粉と水が出会う所です。'), ['ここは、粉と水が出会う所です。'])
+  // 印そのものの話は使わない
+  assert.deepEqual(say('赤い丸が、図の左にあります。'), [])
+  assert.deepEqual(say('粉の袋の横に赤い印が付いています。'), [])
+})
+
+test('Azure の声: 標準の速さでは、料金に数えられる速さのタグを付けない。速さを変えたときだけ付ける', async (t) => {
+  process.env.AZURE_SPEECH_KEY = 'test'
+  process.env.AZURE_SPEECH_REGION = 'test'
+  const { synthesizeAzure } = await import('../server/azure.ts')
+  const sent: string[] = []
+  t.mock.method(globalThis, 'fetch', (_url: unknown, init: RequestInit = {}) => {
+    sent.push(String(init.body))
+    return Promise.resolve(new Response(new Uint8Array([1])))
+  })
+  await synthesizeAzure('粉 & 水', 'ja-JP-NanamiNeural', 1)
+  await synthesizeAzure('粉 & 水', 'ja-JP-NanamiNeural', 1.3)
+  assert.match(sent[0], /<voice name="ja-JP-NanamiNeural">粉 &amp; 水<\/voice>/)
+  assert.match(sent[1], /<prosody rate="1.30">粉 &amp; 水<\/prosody>/)
 })

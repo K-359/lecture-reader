@@ -161,3 +161,63 @@ test('「ページを通して読む」を切っているときは、話を作�
   expect(await app.heardText()).toBe('1章の見出し')
   expect(lectures(app)).toHaveLength(0)
 })
+
+/** 読んだ文を全部つないだもの */
+const said = async (app: AppDriver) => (await app.heard()).map((h) => h.text).join('')
+/** 先に作るほうも、すぐ作るほうも、ms だけ遅れて届く */
+const slow = (ms: number) => (c: Call) => ({ delay: ms, ...whole(c) })
+
+test('話がまだできていないときは、待つ間にページ番号と題を読み、そのまま話につなげる', async ({ app }) => {
+  app.api.set('/api/lecture', slow(1500))
+  await app.open(pdf())
+  const pressed = await app.page.evaluate(() => performance.now())
+  await app.next()
+  await app.waitHeard('1ページ目')
+  expect((await app.heard())[0].at - pressed).toBeLessThan(1000)
+  await expect.poll(async () => (await app.state()).text).toBe('1ページ目。1章の見出し。')
+  await app.waitHeard('このページはここまでです')
+  expect(await said(app)).toBe('1ページ目。1章の見出し。では、1章の話を始めます。1章で大事なのは、水を先に入れることです。だから1章では、粉はあとに入れます。このページはここまでです。')
+})
+
+test('題を読んでいる間に ▼ を押すと、題だけを飛ばして、最初の文から話す', async ({ app }) => {
+  app.api.set('/api/lecture', slow(700))
+  await app.fake((e) => void (e.charMs = 250))
+  await app.open(pdf())
+  await app.next()
+  await app.waitHeard('1ページ目')
+  await wait(900)
+  await app.fake((e) => void (e.charMs = 20))
+  await app.next()
+  await app.waitHeard('このページはここまでです')
+  expect(await said(app)).toMatch(/では、1章の話を始めます。1章で大事なのは/)
+})
+
+test('待つ間に次のページの題を読み始めたら、画面もそのページになる。止めて ▼ を押すと、そのページの始めから', async ({ app }) => {
+  app.api.set('/api/lecture', (c) => (pageOf(c) === 1 ? whole(c) : { delay: 5000, ...whole(c) }))
+  await app.open(pdf(3))
+  await wait(900)
+  await app.next()
+  await app.waitHeard('このページはここまでです')
+  await app.next()
+  await app.waitHeard('2ページ目。')
+  await expect.poll(async () => (await app.state()).page).toBe('2/3')
+  await expect(app.button('■ 止める')).toBeEnabled()
+  await app.button('■ 止める').click()
+  const before = (await app.heard()).length
+  await wait(5200)
+  expect((await app.heard()).length).toBe(before)
+  await app.next()
+  await app.waitHeard('では、2章の話を始めます')
+  expect((await app.state()).page).toBe('2/3')
+})
+
+test('題を読んだあとで話を作れなかったら、題を言い終えてから、書いてある順に読む', async ({ app }) => {
+  app.api.set('/api/lecture', { delay: 700, status: 500, body: { error: '混み合っています。' } })
+  await app.open(pdf())
+  await app.next()
+  await app.waitHeard('このページはここまでです')
+  // 題は 2 回読まない
+  expect(await said(app)).toMatch(/^1ページ目。1章の見出し。(?!.*1章の見出し).*1章の書いてある文です1章の終わりの文です/)
+  expect((await app.heard()).filter((h) => h.cut)).toEqual([])
+  expect(app.errors).toEqual([])
+})
