@@ -60,6 +60,12 @@ export function azureVoiceGender(voice: string): 'female' | 'male' {
   return /Keita|Daichi|Naoki|Masaru/i.test(voice) ? 'male' : 'female'
 }
 
+/**
+ * 読む速さを付ける。prosody の rate に数字を書くと、標準の速さに対する倍率になる。
+ * このタグも料金の文字数（無料枠は月 50 万文字）に数えられ、短く区切った文では本文と同じくらいになるので、標準の速さなら付けない
+ */
+const withSpeed = (xml: string, speed: number) => (speed.toFixed(2) === '1.00' ? xml : `<prosody rate="${speed.toFixed(2)}">${xml}</prosody>`)
+
 export type AzureAudio = {
   /** MP3 */
   audio: ArrayBuffer
@@ -74,10 +80,7 @@ export type AzureAudio = {
 export async function synthesizeAzure(text: string, voice: string, speed: number, signal?: AbortSignal): Promise<AzureAudio> {
   if (!azureConfigured()) throw new AzureUnavailableError(AZURE_NOT_CONFIGURED_MESSAGE)
   const startedAt = Date.now()
-  // prosody の rate に数字を書くと、標準の速さに対する倍率になる
-  const ssml =
-    `<speak version="1.0" xml:lang="ja-JP"><voice name="${escapeXml(voice)}">` +
-    `<prosody rate="${speed.toFixed(2)}">${escapeXml(text)}</prosody></voice></speak>`
+  const ssml = `<speak version="1.0" xml:lang="ja-JP"><voice name="${escapeXml(voice)}">${withSpeed(escapeXml(text), speed)}</voice></speak>`
   // 返事（音声の始まり）が AZURE_FIRST_BYTE_MS 以内に来なければ、あきらめて予備の声に回す。
   // 来たあとは、音声を最後まで受け取るのに 15 秒まで待つ
   const firstByte = new AbortController()
