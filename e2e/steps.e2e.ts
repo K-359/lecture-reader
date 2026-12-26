@@ -77,3 +77,25 @@ test('先読みで書いている途中の図に着いても、届いた文か�
   await app.waitHeard('3つめの説明です')
   expect(app.api.of('/api/explain'), '頼み直さない').toHaveLength(1)
 })
+
+test('ページを通して読むとき、先に届いていたくわしい説明を読んでいる間も「止める」を押せる', async ({ app }) => {
+  await app.page.evaluate(() => {
+    localStorage.setItem('autoRead', 'on')
+    localStorage.setItem('autoDetail', 'on')
+  })
+  await app.page.reload()
+  await app.fake((e) => void (e.charMs = 60))
+  app.api.set('/api/figures', { body: { figures: [{ kind: 'diagram', box }], summary: '' } })
+  // くわしい説明は、ひとことを読み終わる前に全部届いている
+  app.api.set('/api/explain', slowly(1))
+  await app.open(pdf())
+  await app.next()
+  // 待つと、最後の「ここまでです」で押せるようになってしまうので、そのときの状態を見る
+  await app.waitHeard('1つめの説明です')
+  expect(await app.button('■ 止める').isEnabled(), 'くわしい説明の1文目').toBe(true)
+  await app.waitHeard('2つめの説明です')
+  expect(await app.button('■ 止める').isEnabled(), 'くわしい説明の2文目').toBe(true)
+  await app.button('■ 止める').click()
+  await app.page.waitForTimeout(900)
+  expect(await app.heardText()).not.toContain('3つめ')
+})

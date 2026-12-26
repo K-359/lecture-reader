@@ -4,7 +4,7 @@ import Anthropic from '@anthropic-ai/sdk'
 
 // サーバーだけの確認。npx tsx --test --test-force-exit e2e/server.test.ts
 process.env.ANTHROPIC_API_KEY = 'test'
-const { app, columnOrder, distinctFigures, droppedFormula, finishedItems, lineRange, plainProbability, plainSymbols, readingOrder, timeTableSteps, titleLines, toSteps, untold, uprightVector, withoutCounts, withoutRemarks } = await import('../server/app.ts')
+const { app, columnOrder, distinctFigures, droppedFormula, finishedItems, lineRange, plainProbability, plainSymbols, readingOrder, sayable, timeTableSteps, titleLines, toSteps, untold, uprightVector, withoutCounts, withoutRemarks } = await import('../server/app.ts')
 const { timeTable } = await import('../server/prompt.ts')
 
 const img = { pageImage: 'aaaa', detailImage: 'aaaa', pageWidth: 1000, pageHeight: 600 }
@@ -107,6 +107,8 @@ test('図の中に文で書かれているのに、説明に出てこなかっ�
   assert.equal(more.length, 0)
   assert.match(last.text, /雨の日は練習を休みます/)
   assert.doesNotMatch(last.text, /晴れ|軸|int/)
+  // 講師の補足として言う。他人の資料を読むような言い方はしない
+  assert.doesNotMatch(last.text, /とあります|書かれて|図の中には/)
   assert.deepEqual(untold(words.slice(1, 2), '晴れの日は外で走ります。'), [])
 })
 
@@ -115,7 +117,7 @@ const line = (text: string, left: number, top: number, width = 0.4) => ({ text, 
 
 test('図の中の言葉の付け足し: 折り返した文はつなげ、切れはし・凡例の札・もう言った用語は言わない', () => {
   const wrapped = [line('雨の日の練習は体育館を使う', 0.1, 0.2), line('ことができるか先に確かめる', 0.1, 0.255)]
-  assert.match(untold(wrapped, '晴れの日は外で走ります。')[0].text, /「雨の日の練習は体育館を使うことができるか先に確かめる」とあります/)
+  assert.match(untold(wrapped, '晴れの日は外で走ります。')[0].text, /^補足です。雨の日の練習は体育館を使うことができるか先に確かめる。$/)
   // 片方の行を言っていれば、文の全体を言ったものとする
   assert.deepEqual(untold(wrapped, '雨の日の練習は、体育館を使うことができるかを見ます。'), [])
   assert.deepEqual(untold([line('ボタンを押して離すことにより', 0.1, 0.2)], ''), [])
@@ -297,4 +299,71 @@ test('時刻をマスで表した表: 下に続きがあれば、目盛りの行
     '白組は左から順に、掃除2です。',
     '右端の合計は、赤組が9、白組が5です。',
   ])
+})
+
+/** 少しずつ届く AI の返事の代わり。parts を順に届けて、最後に stop の理由で終わる */
+function fakeStream(parts: string[], stop = 'end_turn') {
+  const on: ((delta: string, snapshot: string) => void)[] = []
+  const finalMessage = async () => {
+    let all = ''
+    for (const p of parts) {
+      await new Promise((r) => setImmediate(r))
+      all += p
+      for (const f of on) f(p, all)
+    }
+    return { model: 'm', stop_reason: stop, content: [{ type: 'text', text: all }], usage: { input_tokens: 1, output_tokens: 1 } }
+  }
+  return { on: (_: string, f: (delta: string, snapshot: string) => void) => on.push(f), finalMessage }
+}
+
+test('/api/lecture: 書けた文から順に送り、確認メモは送らない。式は書き起こしに置き換えて渡す', async (t) => {
+  let asked: any
+  const talk = [
+    { lines: [1], box: [], text: 'では、重さの話をします。' },
+    { lines: [2, 3, 9], box: [], text: '重さは、3と4を掛けた12です。' },
+    { lines: [], box: [100, 60, 500, 300], text: '右の箱も、同じ重さです。' },
+  ]
+  let ending = 'end_turn'
+  t.mock.method(Anthropic.Messages.prototype, 'stream', (req: unknown) => {
+    asked = req
+    return fakeStream([`{"facts":"ひみつのメモ","talk":[${JSON.stringify(talk[0])},`, `${JSON.stringify(talk[1])},`, `${JSON.stringify(talk[2])}]}`], ending)
+  })
+  const lines = [line('重さ', 0.1, 0.1), line('w=3!4', 0.1, 0.3), line('=12', 0.1, 0.4)]
+  const call = async (careful: boolean) => {
+    const r = await app.request('/api/lecture', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...img, lines, formulas: [{ lines: [1, 2], text: '$w=3\\times 4=12$' }], before: '前のページの文', careful }) })
+    return (await r.text()).trim().split('\n').map((l) => JSON.parse(l))
+  }
+  const got = await call(true)
+  assert.deepEqual(got.map((g) => g.type), ['talk', 'talk', 'talk', 'done'])
+  assert.deepEqual(got[1], { type: 'talk', text: '重さは、3と4を掛けた12です。', lines: [1, 2], box: null })
+  assert.deepEqual(got[2].box, { left: 0.1, top: 0.1, right: 0.5, bottom: 0.5 })
+  assert.doesNotMatch(JSON.stringify(got), /ひみつのメモ/)
+  const text = asked.messages[0].content.at(-1).text as string
+  assert.match(text, /2 \[[\d,]+\] \$w=3\\times 4=12\$/)
+  assert.match(text, /（2 の続き）/)
+  assert.match(text, /前のページの文/)
+  // 先に作るときだけ、よく考えさせる。すぐ作るときは、1 文ごとの確認メモを書かせる
+  assert.equal(asked.thinking.type, 'adaptive')
+  await call(false)
+  assert.equal(asked.thinking.type, 'disabled')
+  assert.ok(asked.output_config.format.schema.properties.talk.items.properties.check)
+  // 途中で切れたら、最後まで話せたことにしない
+  ending = 'max_tokens'
+  assert.equal((await call(true)).at(-1).type, 'error')
+})
+
+test('/api/lecture: 他人の資料を報告する言い方をしないよう、講師として話させる決まりがある', async () => {
+  const { LECTURE_SYSTEM_PROMPT, EXPLAIN_SYSTEM_PROMPT, FIGURES_SYSTEM_PROMPT, GIST_SYSTEM_PROMPT } = await import('../server/prompt.ts')
+  // 正しさの決まりを書き足すときに、うっかり消さないように
+  for (const p of [LECTURE_SYSTEM_PROMPT, EXPLAIN_SYSTEM_PROMPT, FIGURES_SYSTEM_PROMPT, GIST_SYSTEM_PROMPT]) {
+    assert.match(p, /このスライドを自分で作った講師/)
+    assert.match(p, /書かれています/)
+  }
+})
+
+test('講義の文: 長さの「||」と、$ の外に書かれた転置を、読み違えない書き方に直す', () => {
+  assert.equal(sayable('||p|| の2乗の½です。'), 'p の長さ の2乗の1/2です。')
+  assert.equal(sayable('w_r^t と x の内積です。'), '$w_r^\\top$ と x の内積です。')
+  // もう $ で囲んである式、累乗、コードの「または」は変えない
+  for (const s of ['$w^\\top x$ と $a^t$ です。', '2^t 個です。', 'a || b なら実行します。', 'x^2 です。']) assert.equal(sayable(s), s)
 })
