@@ -126,7 +126,14 @@ export const test = base.extend<{ app: AppDriver }, { mockServer: MockApi }>({
     mockServer.reset()
     await page.addInitScript(installFakes)
     const app = new AppDriver(page, mockServer)
+    // 公開版の守り（public/_headers）に引っかかって動かなかった部品。E2E_PROD=1 のときだけ守りが付くので、ふだんは空のまま
+    const blocked: string[] = []
+    await page.exposeFunction('__blocked', (what: string) => blocked.push(what))
+    await page.addInitScript(() =>
+      document.addEventListener('securitypolicyviolation', (e) => (window as unknown as { __blocked: (w: string) => void }).__blocked(`${e.effectiveDirective} ${e.blockedURI}`)),
+    )
     await app.start()
     await provide(app)
+    expect(blocked, '守りの設定（CSP）が止めた部品').toEqual([])
   },
 })

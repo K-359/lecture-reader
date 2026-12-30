@@ -1,0 +1,10 @@
+# 公開版（Cloudflare）で、画面のファイルに付ける守り。/api/ の返事には付かない
+# - Content-Security-Policy: このアプリの部品だけを動かす。もし画面に不正なコードが混ざっても、動かさず、外へも送らせない
+#   （wasm-unsafe-eval は pdf.js の画像の復号、style の unsafe-inline は画面の位置合わせ、data: と blob: は PDF の中の字体と画像に要る）
+# - ほかのサイトの中に、このアプリを埋め込ませない
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: same-origin
+  Permissions-Policy: camera=(), geolocation=(), microphone=(self)
