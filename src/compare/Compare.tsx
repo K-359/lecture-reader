@@ -17,15 +17,15 @@ type EngineInfo = { engine: Engine; ready: boolean; message?: string; voices: Vo
 const ENGINE_NAMES: Record<Engine, string> = { voicevox: 'VOICEVOX', google: 'Google', azure: 'Azure' }
 const ENGINES: Engine[] = ['voicevox', 'google', 'azure']
 
-/** 講義資料に出てくる、読み間違えやすい言葉を集めた例文 */
+/** 情報の講義によく出てくる、読み間違えやすい言葉を入れて作った例文（実際の資料の文は写さない） */
 const DEFAULT_SENTENCES = [
-  'CPUを有効に使うため、OSは複数のプロセスを切り替えながら実行する。',
+  'OSは、CPUを遊ばせないように、動かすプロセスを次々に入れ替える。',
   'プロセスが入出力（I/O）の完了を待つ間、CPUは使われない。',
   '並行処理と並列処理は異なる。',
   '実行状態のプロセスは、タイムスライスを使い切ると横取り（プリエンプション）されて実行可能状態に戻る。',
   'do-while文では、countが10以下の間、printf関数で値を出力してcount++を繰り返す。',
   'malloc関数で確保したメモリは、使い終わったらfree関数で解放する。',
-  '平均ターンアラウンド時間は (7 + 12 + 5 + 12) / 4 = 9 となる。',
+  '3人の待ち時間の平均は (4 + 9 + 2) / 3 = 5 分です。',
   'PCBには、プロセスID、レジスタの値、スタックポインタなどが保存される。',
   '2つのプロセスが同時に際どい領域に入ると、不整合が発生する恐れがある。',
   'SJFでは処理時間の短いプロセスから順に実行し、SRTFでは残り時間が最も短いものを優先する。',
