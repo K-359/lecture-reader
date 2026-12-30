@@ -187,7 +187,10 @@ AivisSpeech の声を使うときは、先に [AivisSpeech](https://aivis-projec
 標準の話者モデル（ACML 1.0）ではクレジット表記は任意ですが、VOICEVOX にそろえて「音声：AivisSpeech:話者名」と表示しています。
 
 - PC: http://localhost:5175
-- タブレット（同じ Wi-Fi）: ターミナルに出る `Network:` の URL
+- タブレット（同じ Wi-Fi）: `npm run dev` の代わりに `npm run dev:lan` で起動し、ターミナルに出る `Network:` の URL を開く。
+  **ログインの確認がないので、その間は同じ Wi-Fi の人も開けて、AI と声の料金がかかる操作ができます。** 家の Wi-Fi など、信用できる所だけで使い、終わったら止めてください
+
+`npm run dev` は、この PC の中からだけ開けます。どちらの起動でも、`samples/private/` の講義資料と `.env` は配りません（`vite.config.ts` の `server.fs.deny`）。
 
 キーボード操作:
 
@@ -311,10 +314,36 @@ Access の設定が済むまでは公開しても API のキーは使われま�
 
 あとで直したときは `npm run deploy` だけで公開し直せます。キーを変えたときは `npm run deploy:secrets` を実行します。
 
+- 料金がふくらみ続けないように、同じ人が 60 秒に呼べる回数を、AI は 120 回、声は 300 回までにしている（`wrangler.jsonc` の `ratelimits`）。
+  数え方はおおよそで、1 か月の合計は止められないので、Anthropic の管理画面で月の利用額の上限も決めておく
+- Google の API キーは、Google Cloud の「API とサービス」→「認証情報」で、使える API を Cloud Text-to-Speech API だけに制限しておく
+- 画面には、このアプリの部品だけを動かす設定（CSP など）を付けている（`public/_headers`）。外のサイトの部品や通信を足すときは、ここにも書く。
+  この設定を付けたまま画面のテストをするには `E2E_PROD=1 sh e2e/run.sh`
+  （開発用のファイルを直接読む 6 件は、この形では動かないので失敗する。ふつうの `sh e2e/run.sh` では通る）
 - Cloudflare と同じ動きを手元で試すには `npm run dev:worker`（`http://localhost:8788`。手元では Access を確かめない）
 - 無料プランは 1 回のリクエストで使える計算時間が 10 ミリ秒まで（通信を待つ時間は数えない）。
   測ると、声は 5〜20 ミリ秒、図の説明は約 100 ミリ秒使っていた。今は動いているが、
   「CPU の上限を超えた」エラー（1102）が出るようなら有料プラン（Workers Paid）にする
+
+## 週に 1 度のセキュリティの点検
+
+週に 1 度、Claude Code に「セキュリティチェックをして」と頼み、次の順で行う（2026-12-30 から）。
+GitHub の Dependabot のアラート、シークレットスキャン、鍵を含む push を止める機能もオンにしてある。更新の PR を自動で作る機能は使わない。
+
+1. **見る**: `bash scripts/security-check.sh`（`gh` のログインが要る）。読み取りだけで、AI と声の料金はかからない。
+   部品の穴、鍵や講義資料の混入、守りのテスト、公開版がログインを求めるかをまとめて出す
+2. **変わった所を読む**: 前の点検のあとのコミットで、API の入口・ログインの確認・外への通信・記録（ログ）に、新しい穴がないかを見る
+3. **分ける**: 見つかった穴を、公開版で使っている部品・機能に当たるかで分ける。当たらないものや直った版がないものは、理由を付けて待つ
+4. **直す**: 部品は `npm audit fix` で、範囲の中だけで上げる。大きな版は、変わった点を調べてからユーザーと決める。
+   直したら、型の検査・lint・`e2e/server.test.ts`・画面のテスト（`sh e2e/run.sh`）を通す
+5. **報告する**: 見たもの、直したもの、待っているもの（理由つき）を短くまとめる。コミット・push・公開は、ユーザーに頼まれたときだけ行う
+
+月に 1 度は、ユーザーが次の画面も見る:
+
+- Cloudflare Access: 入れる人が、決めたメールアドレスだけか
+- Anthropic の管理画面: 月の利用額の上限があるか。使った額がふだんと違わないか
+- Google Cloud: API キーが Cloud Text-to-Speech API だけに制限されているか（「アプリケーションの制限」は「なし」のまま。
+  Cloudflare Workers から呼ぶので、決まった IP アドレスやウェブサイトに絞ると、予備の声が出なくなる）
 
 ## 構成
 
@@ -354,7 +383,7 @@ Access の設定が済むまでは公開しても API のキーは使われま�
   - `azure.ts` Azure の音声合成への中継
   - `compareTts.ts` 声の聞き比べ用（VOICEVOX・Google・Azure）
 - `wrangler.jsonc` … Cloudflare Workers の設定
-- `scripts/` … `push-secrets.mjs`（`.env` のキーを Cloudflare に登録）、`make-icons.py`（アイコンの PNG を作る）
+- `scripts/` … `push-secrets.mjs`（`.env` のキーを Cloudflare に登録）、`make-icons.py`（アイコンの PNG を作る）、`security-check.sh`（週に 1 度の点検）、`check-private-text.mjs`（講義資料の文が混ざっていないかを調べる）
 
 ## 設定（.env）
 
