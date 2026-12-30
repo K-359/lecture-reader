@@ -412,3 +412,95 @@ test('質問の答え: 場所の印を取り除きながら、書いている途
   assert.deepEqual(answerSoFar('{"answer":"⟦9⟧粉です。"}', size, 3), { answer: '粉です。', places: [{ start: 0, lines: [], box: null }] })
   assert.deepEqual(answerSoFar('{"answer":"粉です。"}', size, 3), { answer: '粉です。', places: [] })
 })
+
+// ---------- 守り ----------
+
+const postJson = (body: unknown, headers: Record<string, string> = {}) => ({ method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) })
+
+const aiReply = (text: string) => ({ model: 'm', content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } })
+
+test('守り: ほかのサイトのページからの依頼は断り、AI にも声にも頼まない。自分のページからは通す', async (t) => {
+  let upstream = 0
+  t.mock.method(Anthropic.Messages.prototype, 'create', async () => {
+    upstream++
+    return aiReply('読みました。')
+  })
+  const ask = (headers: Record<string, string>) => app.request('https://app.example.test/api/read', postJson({ ...img, x: 0.5, y: 0.5, unit: 'block' }, headers))
+  for (const headers of [{ Origin: 'https://evil.example.test' }, { Origin: 'null' }, { Origin: 'https://app.example.test.evil.test' }, { 'Sec-Fetch-Site': 'cross-site' }, { 'Sec-Fetch-Site': 'same-site' }] as Record<string, string>[])
+    assert.equal((await ask({ 'Content-Type': 'text/plain', ...headers })).status, 400, JSON.stringify(headers))
+  assert.equal(upstream, 0, '断った依頼で、外へ頼んだ回数')
+  await ask({ Origin: 'https://app.example.test', 'Sec-Fetch-Site': 'same-origin' })
+  await ask({ Origin: 'http://192.168.0.5:5175', Host: '192.168.0.5:5175' })
+  await ask({})
+  assert.equal(upstream, 3, '自分のページからの依頼で、外へ頼んだ回数')
+})
+
+test('守り: 大きすぎるデータは受け取らない。画像 2 枚のふつうの大きさは通す', async (t) => {
+  let upstream = 0
+  t.mock.method(Anthropic.Messages.prototype, 'create', async () => {
+    upstream++
+    return aiReply('読みました。')
+  })
+  const read = (size: number) => app.request('/api/read', postJson({ ...img, pageImage: 'a'.repeat(size), detailImage: 'a'.repeat(size), x: 0.5, y: 0.5, unit: 'block' }))
+  assert.equal((await read(7 * 1024 * 1024)).status, 413)
+  assert.equal(upstream, 0)
+  await read(3 * 1024 * 1024)
+  assert.equal(upstream, 1)
+  assert.equal((await app.request('/api/tts', postJson({ engine: 'azure', voice: 'ja-JP-NanamiNeural', text: 'あ', pad: 'a'.repeat(40_000) }))).status, 413)
+})
+
+test('守り: 公開版では、同じ人が短い間に呼べる回数を絞る。声と AI は別に数える', async (t) => {
+  const { exportJWK, generateKeyPair, SignJWT } = await import('jose')
+  process.env.ACCESS_TEAM_DOMAIN = 'https://limit.example.test'
+  process.env.ACCESS_AUD = 'aud'
+  const { default: worker } = await import(`../server/worker.ts?${'limit'}`) as typeof import('../server/worker.ts')
+  const { publicKey, privateKey } = await generateKeyPair('RS256')
+  const jwk = { ...(await exportJWK(publicKey)), kid: 'k', alg: 'RS256' }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ keys: [jwk] }))
+  t.mock.method(Anthropic.Messages.prototype, 'create', async () => aiReply('読みました。'))
+  const token = await new SignJWT({}).setProtectedHeader({ alg: 'RS256', kid: 'k' }).setSubject('u1').setIssuer('https://limit.example.test').setAudience('aud').setExpirationTime('1h').sign(privateKey)
+  const counted: string[] = []
+  const limiter = (name: string, ok: boolean) => ({ limit: async ({ key }: { key: string }) => (counted.push(`${name}:${key}`), { success: ok }) })
+  const call = (path: string, body: object, env: object) => worker.request(`https://app.example.test${path}`, postJson(body, { 'Cf-Access-Jwt-Assertion': token }), env)
+  const read = { ...img, x: 0.5, y: 0.5, unit: 'block' }
+  assert.equal((await call('/api/read', read, { AI_LIMIT: limiter('ai', false), VOICE_LIMIT: limiter('voice', true) })).status, 429)
+  assert.equal((await call('/api/tts', { engine: 'azure', text: '' }, { AI_LIMIT: limiter('ai', false), VOICE_LIMIT: limiter('voice', true) })).status, 400, '声は、AI の上限では断らない')
+  assert.equal((await call('/api/read', read, { AI_LIMIT: { limit: async () => Promise.reject(new Error('x')) } })).status, 200, '数えられないときは通す')
+  assert.deepEqual(counted, ['ai:u1', 'voice:u1'])
+})
+
+test('守り: AI の返事の形が崩れても、中身（講義の内容）を記録に残さない', async (t) => {
+  const secret = 'ひみつの講義の文'
+  t.mock.method(Anthropic.Messages.prototype, 'create', async () => aiReply(`{"figures": ${secret}`))
+  const logged: string[] = []
+  for (const k of ['log', 'warn', 'error'] as const) t.mock.method(console, k, (...a: unknown[]) => void logged.push(a.map(String).join(' ')))
+  const res = await app.request('/api/figures', postJson(img))
+  assert.equal(res.status, 502)
+  assert.ok(logged.some((l) => l.includes('返事の形が正しくありません')), '崩れたことは残す')
+  assert.ok(!logged.join('\n').includes(secret))
+})
+
+test('守り: 開発用の API は、localhost か IP アドレスで呼ばれたときだけ受ける', async () => {
+  const { isLocalHost } = await import('../server/localOnly.ts')
+  for (const h of ['localhost:5175', 'localhost', '127.0.0.1:8787', '192.168.0.5:5175', '[::1]:8787']) assert.ok(isLocalHost(h), h)
+  for (const h of ['evil.example.test:8787', 'localhost.evil.test', '127.0.0.1.evil.test', '', undefined]) assert.ok(!isLocalHost(h), String(h))
+})
+
+test('守り: 開発用の画面は、ふだんはこの PC だけに開き、講義資料と鍵のファイルを配らない', async () => {
+  const { isFileServingAllowed, resolveConfig } = await import('vite')
+  const config = await resolveConfig({ configFile: 'vite.config.ts', logLevel: 'silent' }, 'serve')
+  assert.ok(config.server.host === undefined || config.server.host === 'localhost', `host: ${config.server.host}`)
+  const allowed = (url: string) => isFileServingAllowed(config, `/@fs${process.cwd()}${url}`)
+  assert.ok(allowed('/samples/slide.html'))
+  for (const url of ['/samples/private/a.pdf', '/samples/PRIVATE/a.pdf', '/samples/private/sub/a.pdf', '/.env', '/.env.local', '/.dev.vars', '/.git/config']) assert.ok(!allowed(url), url)
+})
+
+test('守り: 公開版の画面に、自分の部品だけを動かす設定を付ける', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const text = await readFile('public/_headers', 'utf8')
+  assert.match(text, /^\/\*$/m)
+  const csp = /^ +Content-Security-Policy: (.*)/m.exec(text)?.[1] ?? ''
+  const script = csp.split(';').find((d) => d.trim().startsWith('script-src')) ?? ''
+  assert.ok(script && !/unsafe-inline|'unsafe-eval'|https?:|\*/.test(script), script)
+  for (const d of ["default-src 'self'", "connect-src 'self'", "object-src 'none'", "frame-ancestors 'none'"]) assert.ok(csp.includes(d), d)
+})
