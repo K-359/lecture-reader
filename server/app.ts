@@ -4,6 +4,7 @@
  */
 import Anthropic from '@anthropic-ai/sdk'
 import { Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import { stream } from 'hono/streaming'
 import {
   buildExplainPrompt,
@@ -105,6 +106,30 @@ class AiTimeoutError extends Error {}
 const AI_TIMEOUT_MESSAGE = 'AI の返事が来ませんでした。もう一度押してください。'
 
 export const app = new Hono()
+
+/**
+ * ほかのサイトのページから呼ばれたら断る（ログイン済みのブラウザや、開発中の PC を使って、料金のかかる API を勝手に使われないように）。
+ * ブラウザは、だれのページからの依頼かを Origin と Sec-Fetch-Site で必ず伝え、ページの側では書き換えられない
+ */
+app.use('/api/*', async (c, next) => {
+  const origin = c.req.header('Origin')
+  const site = c.req.header('Sec-Fetch-Site')
+  const own = c.req.header('Host') ?? new URL(c.req.url).host
+  // どのサイトか分からない Origin（'null'）も、自分のページではない
+  const foreign = origin !== undefined && origin !== `http://${own}` && origin !== `https://${own}`
+  if (foreign || site === 'cross-site' || site === 'same-site') return c.json({ error: 'このアプリの画面から使ってください。' }, 400)
+  await next()
+})
+
+/**
+ * 受け取る大きさの上限（バイト）。画像は長い辺 1568px の JPEG を 2 枚まで送るので、いちばん重い写真でも 6MB ほど。
+ * 読み上げは 1000 文字まで、声は 60 秒まで
+ */
+const MAX_BODY = 12 * 1024 * 1024
+const MAX_TTS_BODY = 32 * 1024
+const limitTo = (maxSize: number) => bodyLimit({ maxSize, onError: (c) => c.json({ error: '送るデータが大きすぎます。' }, 413) })
+const [limitAny, limitTts, limitStt] = [limitTo(MAX_BODY), limitTo(MAX_TTS_BODY), limitTo(STT_MAX_BYTES)]
+app.use('/api/*', (c, next) => (c.req.path === '/api/tts' ? limitTts : c.req.path === '/api/stt' ? limitStt : limitAny)(c, next))
 
 type ReadRequest = {
   /** ページ全体の画像（JPEG の base64、data URL の接頭辞なし）。クリック位置に印を描いてある */
@@ -786,7 +811,7 @@ app.post('/api/figures', async (c) => {
     try {
       parsed = JSON.parse(json) as typeof parsed
     } catch {
-      console.error('[figures] 返事の形が正しくありません:', json.slice(0, 200))
+      console.error('[figures] 返事の形が正しくありません', `${json.length}文字`)
       return c.json({ error: '図の範囲を取れませんでした。' }, 502)
     }
     const found = Array.isArray(parsed.figures)
@@ -1067,7 +1092,7 @@ app.post('/api/ask', async (c) => {
       const json = response.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
       const { answer, places } = answerSoFar(json, size, lines.length)
       if (!answer.trim()) {
-        console.error('[ask] 返事の形が正しくありません:', json.slice(0, 200))
+        console.error('[ask] 返事の形が正しくありません', `${json.length}文字`)
         emit({ type: 'error', error: '答えを作れませんでした。' })
         return
       }
@@ -1176,7 +1201,7 @@ app.post('/api/math', async (c) => {
     try {
       parsed = JSON.parse(json) as { items?: unknown }
     } catch {
-      console.error('[math] 返事の形が正しくありません:', json.slice(0, 200))
+      console.error('[math] 返事の形が正しくありません', `${json.length}文字`)
       return c.json({ error: '式を書き起こせませんでした。' }, 502)
     }
     const used = new Set<number>()
@@ -1391,7 +1416,7 @@ app.post('/api/table', async (c) => {
     try {
       parsed = JSON.parse(json) as { rows?: unknown }
     } catch {
-      console.error('[table] 返事の形が正しくありません:', json.slice(0, 200))
+      console.error('[table] 返事の形が正しくありません', `${json.length}文字`)
       return c.json({ error: '表を読めませんでした。' }, 502)
     }
     const rows = (Array.isArray(parsed.rows) ? parsed.rows : []).slice(0, 30).flatMap((r: unknown) => {

@@ -18,6 +18,11 @@
     "ACCESS_TEAM_DOMAIN": "https://proud-frog-356f.cloudflareaccess.com",
     "ACCESS_AUD": "52d07b3470fd4a3a556f05d80cfe659f4a8eb2bdb0673323db1bc1f0d4d36751"
   },
+  // 同じ人が 60 秒に呼べる回数の上限（server/worker.ts）。料金がふくらみ続けるのを防ぐためで、ふつうに使う回数よりずっと多い
+  "ratelimits": [
+    { "name": "AI_LIMIT", "namespace_id": "3591", "simple": { "limit": 120, "period": 60 } },
+    { "name": "VOICE_LIMIT", "namespace_id": "3592", "simple": { "limit": 300, "period": 60 } }
+  ],
   // ダッシュボードでログを見られるようにする
   "observability": { "enabled": true }
 }

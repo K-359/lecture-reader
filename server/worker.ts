@@ -12,7 +12,11 @@ import { Hono } from 'hono'
 import { createRemoteJWKSet, errors, jwtVerify } from 'jose'
 import { app } from './app.ts'
 
-const worker = new Hono()
+/** 回数の上限（wrangler.jsonc の ratelimits） */
+type Limiter = { limit: (o: { key: string }) => Promise<{ success: boolean }> }
+type Env = { Bindings: { AI_LIMIT?: Limiter; VOICE_LIMIT?: Limiter }; Variables: { user: string } }
+
+const worker = new Hono<Env>()
 
 /** Access の公開鍵の一覧。一度取ったら同じ Worker の中で使い回す（jose が期限を見て取り直す） */
 let jwks: ReturnType<typeof createRemoteJWKSet> | null = null
@@ -37,12 +41,33 @@ worker.use('/api/*', async (c, next) => {
   if (!token) return c.json({ error: 'ログインしていません。ページを開き直してください。' }, 403)
   try {
     jwks ??= createRemoteJWKSet(new URL(`${team}/cdn-cgi/access/certs`))
-    await jwtVerify(token, jwks, { issuer: team, audience: aud })
+    const { payload } = await jwtVerify(token, jwks, { issuer: team, audience: aud })
+    c.set('user', payload.sub ?? '')
   } catch (e) {
     console.warn('[access] ログインの証明を確かめられませんでした:', e instanceof Error ? e.message : e)
     // 公開鍵を取りに行けなかっただけなら、ログインが切れたとは言わない（通さないのは同じ）
     if (!isBadToken(e)) return c.json({ error: '通信がうまくいきませんでした。少し待って、もう一度試してください。' }, 503)
     return c.json({ error: 'ログインの期限が切れました。ページを開き直してください。' }, 403)
+  }
+  await next()
+})
+
+/**
+ * 同じ人が短い間に呼べる回数を絞る（ログインを盗まれたり、画面の不具合で頼み続けたりしたときに、料金がふくらみ続けないように）。
+ * ふつうに使う回数よりずっと多くしてある。数えるのに失敗したときは、読めなくなるほうが困るので通す
+ */
+worker.use('/api/*', async (c, next) => {
+  const voice = c.req.path === '/api/tts' || c.req.path === '/api/stt'
+  const limiter = voice ? c.env?.VOICE_LIMIT : c.env?.AI_LIMIT
+  if (c.req.method === 'POST' && limiter) {
+    const { success } = await limiter.limit({ key: c.get('user') || 'local' }).catch((e: unknown) => {
+      console.error('[limit] 回数を数えられませんでした:', e instanceof Error ? e.message : e)
+      return { success: true }
+    })
+    if (!success) {
+      console.warn(`[limit] ${voice ? '声' : 'AI'} の回数の上限に届きました`)
+      return c.json({ error: '短い間に使いすぎました。1 分ほど待って、もう一度試してください。' }, 429)
+    }
   }
   await next()
 })
