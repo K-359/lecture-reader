@@ -314,6 +314,9 @@ Access の設定が済むまでは公開しても API のキーは使われま�
 
 あとで直したときは `npm run deploy` だけで公開し直せます。キーを変えたときは `npm run deploy:secrets` を実行します。
 
+`npm run deploy` は、公開の前に型の検査（画面とサーバー）・lint・サーバーのテストを行い、1 つでも落ちたら公開せずに止まります。
+検査だけをするときは `npm run check` を実行します。画面のテスト（`sh e2e/run.sh`）は 5 分ほどかかるので、入れていません。
+
 - 料金がふくらみ続けないように、同じ人が 60 秒に呼べる回数を、AI は 120 回、声は 300 回までにしている（`wrangler.jsonc` の `ratelimits`）。
   数え方はおおよそで、1 か月の合計は止められないので、Anthropic の管理画面で月の利用額の上限も決めておく
 - Google の API キーは、Google Cloud の「API とサービス」→「認証情報」で、使える API を Cloud Text-to-Speech API だけに制限しておく

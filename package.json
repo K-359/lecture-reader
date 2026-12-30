@@ -11,9 +11,11 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b && tsc -p tsconfig.server.json",
     "lint": "oxlint",
+    "test:server": "tsx --test --test-force-exit e2e/server.test.ts",
+    "check": "npm run typecheck && npm run lint && npm run test:server",
     "preview": "vite preview",
     "dev:worker": "npm run build && wrangler dev --port 8788",
-    "deploy": "npm run build && wrangler deploy",
+    "deploy": "npm run check && npm run build && wrangler deploy",
     "deploy:secrets": "node scripts/push-secrets.mjs"
   },
   "dependencies": {
