@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "concurrently -k -n api,web -c cyan,magenta \"npm:dev:api\" \"npm:dev:web\"",
+    "dev:lan": "concurrently -k -n api,web -c cyan,magenta \"npm:dev:api\" \"npm:dev:web -- --host\"",
     "dev:api": "tsx watch --include .env server/node.ts",
     "dev:web": "vite",
     "build": "tsc -b && vite build",

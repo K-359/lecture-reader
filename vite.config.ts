@@ -50,11 +50,25 @@ export default defineConfig(({ mode }) => ({
   server: {
     port: 5175,
     strictPort: true,
-    // タブレットから同じ Wi-Fi で開けるように
-    host: true,
+    // ふだんはこの PC からだけ開ける。タブレットから同じ Wi-Fi で開くときは npm run dev:lan（vite --host）
     proxy: {
-      // API サーバーと同じく .env の API_PORT を読む
-      '/api': `http://localhost:${loadEnv(mode, process.cwd(), '').API_PORT || 8787}`,
+      // API サーバーと同じく .env の API_PORT を読む。
+      // Host は書き換えない（API は、依頼元のページ（Origin）と Host が同じかを見て、ほかのサイトからの依頼を断る）
+      '/api': { target: `http://127.0.0.1:${loadEnv(mode, process.cwd(), '').API_PORT || 8787}`, changeOrigin: false },
+    },
+    fs: {
+      // 開発中に配らないファイル。書くと Vite の既定の一覧と置き換わるので、既定の分も書いておく。最後の 2 つがこのアプリの分
+      // （samples/private は著作物の講義資料。npm run dev:lan のとき、同じ Wi-Fi の人に開かれないように）
+      deny: [
+        '.env',
+        '.env.*',
+        '*.{crt,pem,key,p12,pfx,cer,der}',
+        '.npmrc',
+        '.yarnrc.yml',
+        '**/.git/**',
+        '.dev.vars*',
+        '**/samples/private/**',
+      ],
     },
   },
 }))
